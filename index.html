@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SQL Mastery: 10-Week Roadmap</title>
+  <meta name="description" content="99 hand-picked SQL interview problems from basics to advanced, with solutions, patterns to memorise and interactive visualizations.">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><ellipse cx='32' cy='14' rx='22' ry='8' fill='%232563eb'/><path d='M10 14v36c0 4.4 9.8 8 22 8s22-3.6 22-8V14' fill='none' stroke='%232563eb' stroke-width='5'/><path d='M10 32c0 4.4 9.8 8 22 8s22-3.6 22-8' fill='none' stroke='%232563eb' stroke-width='5'/></svg>">
+  <link rel="stylesheet" href="assets/css/style.css">
+  <script>
+    // apply saved theme before paint (avoids a flash)
+    (function () {
+      var t = localStorage.getItem('sqlm.theme');
+      if (!t) t = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', t);
+    })();
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#roadmap" aria-label="SQL Mastery home">
+        <svg viewBox="0 0 64 64" width="26" height="26" aria-hidden="true"><ellipse cx="32" cy="14" rx="22" ry="8" fill="currentColor"/><path d="M10 14v36c0 4.4 9.8 8 22 8s22-3.6 22-8V14" fill="none" stroke="currentColor" stroke-width="5"/><path d="M10 32c0 4.4 9.8 8 22 8s22-3.6 22-8" fill="none" stroke="currentColor" stroke-width="5"/></svg>
+        <span>SQL Mastery</span>
+      </a>
+      <nav class="tabs" aria-label="Sections">
+        <a href="#roadmap"  data-tab="roadmap">Roadmap</a>
+        <a href="#patterns" data-tab="patterns">Code to Remember</a>
+        <a href="#visuals"  data-tab="visuals">Visualizations</a>
+        <a href="#review"   data-tab="review">Review</a>
+      </nav>
+      <div class="topbar-right">
+        <div class="search-wrap">
+          <input id="search" type="search" placeholder="Search problems, tags…  ( / )" autocomplete="off" aria-label="Search problems">
+        </div>
+        <div class="progress-pill" title="Problems solved">
+          <div class="progress-bar"><div id="progress-fill"></div></div>
+          <span id="progress-text">0/0</span>
+        </div>
+        <button id="theme-toggle" class="icon-btn" title="Toggle dark mode" aria-label="Toggle dark mode">
+          <svg class="i-sun" viewBox="0 0 24 24" width="18" height="18"><circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <svg class="i-moon" viewBox="0 0 24 24" width="18" height="18"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="app">
+    <section id="view-roadmap"  class="view" hidden></section>
+    <section id="view-patterns" class="view" hidden></section>
+    <section id="view-visuals"  class="view" hidden></section>
+    <section id="view-review"   class="view" hidden></section>
+  </main>
+
+  <!-- floating 15-minute timer -->
+  <div id="timer" class="timer" hidden>
+    <div class="timer-label" id="timer-label">Timer</div>
+    <div class="timer-time" id="timer-time">15:00</div>
+    <div class="timer-actions">
+      <button id="timer-pause" class="btn small">Pause</button>
+      <button id="timer-reset" class="btn small ghost">Reset</button>
+      <button id="timer-close" class="btn small ghost" aria-label="Close timer">✕</button>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <footer class="footer">
+    <p>Progress, stars and notes are saved in your browser (localStorage). LeetCode solutions use MySQL; DataLemur solutions use PostgreSQL.
+      <button id="export-btn" class="linklike">Export progress</button> ·
+      <label class="linklike" for="import-file">Import</label><input id="import-file" type="file" accept="application/json" hidden> ·
+      <button id="reset-btn" class="linklike danger">Reset</button>
+    </p>
+  </footer>
+
+  <script src="assets/js/data.js"></script>
+  <script src="assets/js/patterns.js"></script>
+  <script src="assets/js/visuals.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>
