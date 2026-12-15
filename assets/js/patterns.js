@@ -182,7 +182,7 @@ LEFT JOIN texts t
   ON t.email_id = e.email_id
  AND t.signup_action = 'Confirmed';     -- condition in ON, not WHERE` }
   ],
-  notes: ["PostgreSQL: 1/2 = 0, ROUND(double, n) fails → cast to NUMERIC/DECIMAL.", "MySQL: 1/2 = 0.5000 (decimal), so less dangerous."]
+  notes: ["PostgreSQL: 1/2 = 0, ROUND(double, n) fails → cast to NUMERIC/DECIMAL.", "SQL Server: 1/2 = 0 too, and AVG of an INT column is an INT. Multiply by 1.0.", "MySQL: 1/2 = 0.5000 (decimal), so less dangerous."]
 },
 {
   id: "division", group: "Aggregation", title: "Relational division: 'bought ALL' / 'ONLY'",
@@ -243,7 +243,8 @@ WHERE rnk <= 3;` }],
     "ROW_NUMBER: exactly N rows, ties broken arbitrarily (add tie-breakers!).",
     "RANK: ties share rank, then gaps (1,1,3). 'Top N rows incl. ties.'",
     "DENSE_RANK: ties share rank, no gaps (1,1,2). 'Top N distinct values.'",
-    "PostgreSQL shortcut for top-1: SELECT DISTINCT ON (dept) … ORDER BY dept, salary DESC."
+    "PostgreSQL shortcut for top-1: SELECT DISTINCT ON (dept) … ORDER BY dept, salary DESC.",
+    "SQL Server: TOP (n) WITH TIES returns the top n rows plus any rows tied with the last one."
   ]
 },
 {
@@ -525,7 +526,7 @@ SELECT * FROM org ORDER BY lvl;` },
 SELECT * FROM nums;
 -- PostgreSQL shortcut: SELECT generate_series('2024-01-01'::date, '2024-01-31', '1 day');` }
   ],
-  notes: ["Always have a termination condition. Use a depth counter if data may contain cycles.", "MySQL 8+ and PostgreSQL both need the RECURSIVE keyword."]
+  notes: ["Always have a termination condition. Use a depth counter if data may contain cycles.", "MySQL 8+ and PostgreSQL need the RECURSIVE keyword; SQL Server must leave it out and needs UNION ALL."]
 },
 {
   id: "procs", group: "Write & Procedural", title: "Stored procedures & functions",
@@ -607,3 +608,342 @@ window.CHECKLIST = [
   ["Dates", "Inclusive end? Timestamp vs date? Year boundary?"],
   ["Output", "Exact column names, rounding, sort order?"]
 ];
+
+/* =========================================================================
+   Dialect layer for the patterns above.
+   When a dialect is picked at the top of the page:
+     only: block is shown only for these dialects (all are shown in "Auto")
+     v:    per-dialect version of the block's code
+   add: extra blocks, cols: extra table column per row (SQL Server).
+   ========================================================================= */
+window.PATTERN_DIALECTS = {
+  skeleton: {
+    "Write order vs run order": { v: { sqlserver: `SELECT   DISTINCT TOP (10) col, AGG(x) AS a, WIN() OVER (...)  -- 5. window fns 6. DISTINCT 8. TOP
+FROM     t1 JOIN t2 ON ...                              -- 1. build rows
+WHERE    row_condition                                  -- 2. filter rows (no aggregates!)
+GROUP BY col                                            -- 3. make groups
+HAVING   AGG(x) > 10                                    -- 4. filter groups
+ORDER BY a DESC;                                        -- 7. aliases OK here
+-- paging instead of TOP: ORDER BY a DESC OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY;` } }
+  },
+  null: {
+    "Comparisons": { v: {
+      mysql: `WHERE col IS NULL / IS NOT NULL         -- never = NULL
+WHERE col <> 2 OR col IS NULL            -- keep NULLs explicitly
+WHERE COALESCE(col, 0) <> 2              -- or replace them
+WHERE a <=> b                            -- NULL-safe equality (MySQL)`,
+      postgres: `WHERE col IS NULL / IS NOT NULL         -- never = NULL
+WHERE col <> 2 OR col IS NULL            -- keep NULLs explicitly
+WHERE COALESCE(col, 0) <> 2              -- or replace them
+WHERE a IS NOT DISTINCT FROM b           -- NULL-safe equality`,
+      sqlserver: `WHERE col IS NULL / IS NOT NULL         -- never = NULL
+WHERE col <> 2 OR col IS NULL            -- keep NULLs explicitly
+WHERE ISNULL(col, 0) <> 2                -- or replace them (COALESCE works too)
+WHERE a IS NOT DISTINCT FROM b           -- NULL-safe equality (SQL Server 2022+)` } },
+    "Functions": { v: {
+      postgres: `COALESCE(a, b, 0)     -- first non-NULL (portable)
+NULLIF(x, 0)          -- NULL if x = 0
+x / NULLIF(y, 0)      -- safe division: NULL instead of error`,
+      sqlserver: `COALESCE(a, b, 0)     -- first non-NULL (portable)
+ISNULL(a, 0)          -- SQL Server, exactly 2 args  |  NULLIF(x, 0) → NULL if x = 0
+x / NULLIF(y, 0)      -- safe division: NULL instead of error` } }
+  },
+  union: {
+    "ORDER BY/LIMIT per part (MySQL)": { label: "ORDER BY / LIMIT per part", v: {
+      postgres: `(SELECT name FROM a ORDER BY x DESC LIMIT 1)
+UNION ALL
+(SELECT title FROM b ORDER BY y DESC LIMIT 1);`,
+      sqlserver: `SELECT * FROM (SELECT TOP 1 name  FROM a ORDER BY x DESC) t1
+UNION ALL
+SELECT * FROM (SELECT TOP 1 title FROM b ORDER BY y DESC) t2;   -- wrap each part` } }
+  },
+  joins: {
+    "Filter in ON keeps unmatched rows": { v: { postgres: `-- every user, with their 2019 order count (0 if none)
+SELECT u.user_id, COUNT(o.order_id) AS orders_2019
+FROM users u
+LEFT JOIN orders o
+  ON o.buyer_id = u.user_id
+ AND EXTRACT(YEAR FROM o.order_date) = 2019   -- ✅ in ON: users w/o 2019 orders stay
+GROUP BY u.user_id;
+-- WHERE EXTRACT(YEAR FROM o.order_date) = 2019  -- ❌ in WHERE: turns it into an INNER JOIN` } },
+    "FULL OUTER JOIN in MySQL": { label: "FULL OUTER JOIN", v: {
+      postgres: `SELECT ... FROM a FULL OUTER JOIN b ON a.id = b.id;   -- built in`,
+      sqlserver: `SELECT ... FROM a FULL OUTER JOIN b ON a.id = b.id;   -- built in` } }
+  },
+  "self-join": {
+    "Row vs previous date": { v: {
+      mysql: `JOIN weather y ON DATEDIFF(t.record_date, y.record_date) = 1`,
+      postgres: `JOIN weather y ON t.record_date = y.record_date + 1`,
+      sqlserver: `JOIN weather y ON y.record_date = DATEADD(day, -1, t.record_date)` } }
+  },
+  "cond-agg": {
+    "MySQL booleans": { only: ["mysql"] },
+    "PostgreSQL FILTER": { only: ["postgres"] },
+    add: [{ label: "SQL Server IIF", only: ["sqlserver"], sql: `SUM(IIF(state = 'approved', 1, 0))          -- no booleans inside SUM/AVG
+AVG(CASE WHEN status <> 'completed' THEN 1.0 ELSE 0 END)   -- 1.0, not 1: AVG of INT is INT!` }]
+  },
+  rates: {
+    "Templates": { v: {
+      mysql: `-- rate = AVG of a 0/1 flag (MySQL can AVG the boolean directly)
+ROUND(AVG(action = 'confirmed'), 2)
+
+-- percentage (MySQL '/' is already decimal division)
+ROUND(100 * SUM(cond) / COUNT(*), 2)
+
+-- safe division: x / 0 gives NULL in MySQL, but say it explicitly
+numerator / NULLIF(denominator, 0)
+
+-- weighted average (NOT AVG(price))
+SUM(price * units) / SUM(units)`,
+      sqlserver: `-- rate = AVG of a 0/1 flag: use 1.0 or SQL Server returns an INT
+ROUND(AVG(CASE WHEN action = 'confirmed' THEN 1.0 ELSE 0 END), 2)
+
+-- percentage, avoiding integer division (INT / INT = INT!)
+ROUND(100.0 * SUM(CASE WHEN cond THEN 1 ELSE 0 END) / COUNT(*), 2)
+CAST(COUNT(x) AS DECIMAL(10,4)) / COUNT(*)
+
+-- safe division
+numerator / NULLIF(denominator, 0)
+
+-- weighted average (NOT AVG(price))
+SUM(price * units) * 1.0 / SUM(units)` } },
+    "Keep the denominator with LEFT JOIN": { v: {
+      mysql: `SELECT ROUND(COUNT(t.email_id) / COUNT(e.email_id), 2)
+FROM emails e
+LEFT JOIN texts t
+  ON t.email_id = e.email_id
+ AND t.signup_action = 'Confirmed';     -- condition in ON, not WHERE`,
+      sqlserver: `SELECT ROUND(COUNT(t.email_id) * 1.0 / COUNT(e.email_id), 2)
+FROM emails e
+LEFT JOIN texts t
+  ON t.email_id = e.email_id
+ AND t.signup_action = 'Confirmed';     -- condition in ON, not WHERE` } }
+  },
+  nth: {
+    "Three ways": { v: { sqlserver: `-- scalar subquery → NULL when empty
+SELECT (SELECT DISTINCT salary FROM employee
+        ORDER BY salary DESC OFFSET 1 ROWS FETCH NEXT 1 ROWS ONLY) AS second_highest;
+
+-- MAX below MAX
+SELECT MAX(salary) FROM employee
+WHERE salary < (SELECT MAX(salary) FROM employee);
+
+-- DENSE_RANK (generalises to N)
+SELECT MAX(salary) FROM (
+  SELECT salary, DENSE_RANK() OVER (ORDER BY salary DESC) AS r FROM employee
+) t WHERE r = 2;` } }
+  },
+  latest: {
+    "Tuple IN (MySQL / PG)": { only: ["mysql", "postgres"] },
+    add: [{ label: "Join to the MIN (SQL Server: no tuple IN)", only: ["sqlserver"], sql: `SELECT o.*
+FROM orders o
+JOIN (SELECT customer_id, MIN(order_date) AS first_date
+      FROM orders GROUP BY customer_id) f
+  ON f.customer_id = o.customer_id AND f.first_date = o.order_date;` }]
+  },
+  rolling: {
+    "ROWS vs RANGE": { v: {
+      mysql: `-- last 3 ROWS (fine when exactly one row per day, no gaps)
+AVG(x) OVER (PARTITION BY user_id ORDER BY d
+             ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+
+-- last 7 calendar DAYS (handles gaps)
+SUM(x) OVER (ORDER BY d RANGE BETWEEN INTERVAL 6 DAY PRECEDING AND CURRENT ROW)`,
+      postgres: `-- last 3 ROWS (fine when exactly one row per day, no gaps)
+AVG(x) OVER (PARTITION BY user_id ORDER BY d
+             ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+
+-- last 7 calendar DAYS (handles gaps)
+SUM(x) OVER (ORDER BY d RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW)`,
+      sqlserver: `-- last 3 ROWS (fine when exactly one row per day, no gaps)
+AVG(x * 1.0) OVER (PARTITION BY user_id ORDER BY d
+                   ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+
+-- last 7 calendar DAYS: RANGE can't take an interval in SQL Server → join the window
+SELECT d.day, SUM(w.x) AS x_7d
+FROM daily d
+JOIN daily w ON w.day BETWEEN DATEADD(day, -6, d.day) AND d.day
+GROUP BY d.day;` } }
+  },
+  "lag-lead": {
+    "Gap to previous event": { v: {
+      mysql: `WITH g AS (
+  SELECT *, LAG(ts) OVER (PARTITION BY card, merchant, amount ORDER BY ts) AS prev_ts
+  FROM payments
+)
+SELECT COUNT(*) FROM g WHERE prev_ts >= ts - INTERVAL 10 MINUTE;`,
+      sqlserver: `WITH g AS (
+  SELECT *, LAG(ts) OVER (PARTITION BY card, merchant, amount ORDER BY ts) AS prev_ts
+  FROM payments
+)
+SELECT COUNT(*) FROM g WHERE prev_ts >= DATEADD(minute, -10, ts);` } }
+  },
+  islands: {
+    "Dates (PostgreSQL)": { only: ["postgres"] },
+    "Dates (MySQL)": { only: ["mysql"] },
+    add: [{ label: "Dates (SQL Server)", only: ["sqlserver"], sql: `WITH days AS (SELECT DISTINCT user_id, CAST(ts AS DATE) AS d FROM tx),
+g AS (
+  SELECT user_id, d,
+         DATEADD(day, -ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY d), d) AS grp
+  FROM days
+)
+SELECT user_id, MIN(d) AS start, MAX(d) AS finish, COUNT(*) AS len
+FROM g GROUP BY user_id, grp HAVING COUNT(*) >= 3;` }]
+  },
+  retention: {
+    "Retained (active now AND last month)": { v: {
+      mysql: `SELECT COUNT(DISTINCT c.user_id)
+FROM actions c
+WHERE c.d >= '2022-07-01' AND c.d < '2022-08-01'
+  AND EXISTS (SELECT 1 FROM actions p
+              WHERE p.user_id = c.user_id
+                AND DATE_FORMAT(p.d, '%Y-%m') = DATE_FORMAT(c.d - INTERVAL 1 MONTH, '%Y-%m'));`,
+      sqlserver: `SELECT COUNT(DISTINCT c.user_id)
+FROM actions c
+WHERE DATETRUNC(month, c.d) = '2022-07-01'
+  AND EXISTS (SELECT 1 FROM actions p
+              WHERE p.user_id = c.user_id
+                AND DATETRUNC(month, p.d) = DATEADD(month, -1, DATETRUNC(month, c.d)));` } },
+    "Day-1 retention (MySQL)": { label: "Day-1 retention", v: {
+      postgres: `WITH f AS (SELECT player_id, MIN(event_date) AS first_day FROM activity GROUP BY player_id)
+SELECT ROUND(COUNT(a.player_id)::numeric / COUNT(*), 2)
+FROM f LEFT JOIN activity a
+  ON a.player_id = f.player_id AND a.event_date = f.first_day + 1;`,
+      sqlserver: `WITH f AS (SELECT player_id, MIN(event_date) AS first_day FROM activity GROUP BY player_id)
+SELECT ROUND(COUNT(a.player_id) * 1.0 / COUNT(*), 2)
+FROM f LEFT JOIN activity a
+  ON a.player_id = f.player_id AND a.event_date = DATEADD(day, 1, f.first_day);` } }
+  },
+  "median-mode": {
+    "PostgreSQL": { only: ["postgres"] },
+    "MySQL median": { only: ["mysql"] },
+    add: [{ label: "SQL Server", only: ["sqlserver"], sql: `-- PERCENTILE_CONT is a WINDOW function here: add OVER () and DISTINCT
+SELECT DISTINCT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) OVER () AS median
+FROM t;
+-- expand a frequency table (SQL Server 2022+)
+FROM freq CROSS APPLY GENERATE_SERIES(1, freq.num_users) g` }]
+  },
+  dates: { title: "Date functions across dialects", cols: [
+    "YEAR(d), MONTH(d)", "FORMAT(d, 'yyyy-MM')", "FORMAT(d, 'MMM-yyyy')", "DATETRUNC(month, d)", "DATEADD(day, 1, d)",
+    "DATEDIFF(day, earlier, later)", "CAST(ts AS DATE)", "DATEDIFF(second, a, b)", "DATEPART(weekday, d)  (1 = Sun*)", "CAST(GETDATE() AS DATE), GETDATE()"] },
+  strings: { title: "String functions & regex across dialects", cols: [
+    "LEN(s)  (ignores trailing spaces)", "a + b  /  CONCAT(a, b)", "SUBSTRING(s, 2, LEN(s)), LEFT(s, 1), RIGHT(s, 3)", "UPPER, LOWER",
+    "STRING_AGG(x, ',') WITHIN GROUP (ORDER BY x)  (no DISTINCT)", "LIKE (case depends on collation; usually insensitive)",
+    "No regex before 2025: LIKE '[A-Za-z]%'  /  2025: REGEXP_LIKE", "CHARINDEX('@', s)", "REPLACE(s, a, b), TRIM(s)"],
+    "Regex cheat": { v: { sqlserver: `-- SQL Server 2022 has no regex: LIKE supports character classes
+LIKE '[A-Za-z]%'            -- starts with a letter
+NOT LIKE '%[^A-Za-z0-9_.-]%' -- only allowed characters
+RIGHT(mail, 13) = '@leetcode.com' COLLATE Latin1_General_CS_AS   -- case-sensitive compare` } } },
+  dml: {
+    "Delete duplicates, keep smallest id": { v: {
+      mysql: `DELETE p1 FROM person p1
+JOIN person p2 ON p1.email = p2.email AND p1.id > p2.id;`,
+      postgres: `DELETE FROM person p1 USING person p2
+WHERE p1.email = p2.email AND p1.id > p2.id;`,
+      sqlserver: `WITH d AS (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY email ORDER BY id) AS rn
+  FROM person
+)
+DELETE FROM d WHERE rn > 1;          -- delete through a CTE
+-- or: DELETE p1 FROM person p1 JOIN person p2 ON p1.email = p2.email AND p1.id > p2.id;` } },
+    "Update with CASE / join": { v: {
+      mysql: `UPDATE salary SET sex = CASE sex WHEN 'm' THEN 'f' ELSE 'm' END;
+UPDATE emp e JOIN dept d ON e.dept_id = d.id SET e.bonus = d.bonus_pct * e.salary;`,
+      postgres: `UPDATE salary SET sex = CASE sex WHEN 'm' THEN 'f' ELSE 'm' END;
+UPDATE emp e SET bonus = d.bonus_pct * e.salary FROM dept d WHERE e.dept_id = d.id;`,
+      sqlserver: `UPDATE salary SET sex = IIF(sex = 'm', 'f', 'm');
+UPDATE e SET bonus = d.bonus_pct * e.salary
+FROM emp e JOIN dept d ON e.dept_id = d.id;` } },
+    "Insert / upsert": { v: {
+      mysql: `INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y');
+INSERT INTO t (a, b) SELECT a, b FROM staging;
+INSERT INTO t (id, v) VALUES (1, 10) ON DUPLICATE KEY UPDATE v = VALUES(v);   -- upsert`,
+      postgres: `INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y');
+INSERT INTO t (a, b) SELECT a, b FROM staging;
+INSERT INTO t (id, v) VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;   -- upsert`,
+      sqlserver: `INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y');
+INSERT INTO t (a, b) SELECT a, b FROM staging;
+MERGE t AS tgt                                   -- upsert
+USING (VALUES (1, 10)) AS src (id, v) ON tgt.id = src.id
+WHEN MATCHED THEN UPDATE SET v = src.v
+WHEN NOT MATCHED THEN INSERT (id, v) VALUES (src.id, src.v);` } },
+    "DDL basics": { v: { sqlserver: `CREATE TABLE orders (
+  id          INT IDENTITY(1,1) PRIMARY KEY,
+  customer_id INT NOT NULL REFERENCES customers(id),
+  amount      DECIMAL(10,2) CHECK (amount >= 0),
+  created_at  DATETIME2 DEFAULT SYSDATETIME()
+);
+ALTER TABLE orders ADD status VARCHAR(20) DEFAULT 'new';   -- no COLUMN keyword
+CREATE INDEX idx_orders_customer ON orders(customer_id);
+TRUNCATE TABLE t;   -- remove all rows fast     DROP TABLE t;   -- remove table` } }
+  },
+  recursive: {
+    "Org chart with levels": { v: { sqlserver: `WITH org AS (                                     -- no RECURSIVE keyword in SQL Server
+  SELECT id, name, manager_id, 1 AS lvl          -- anchor: the root(s)
+  FROM employees
+  WHERE manager_id IS NULL
+  UNION ALL                                      -- must be UNION ALL
+  SELECT e.id, e.name, e.manager_id, o.lvl + 1   -- step: children of previous level
+  FROM employees e
+  JOIN org o ON e.manager_id = o.id
+)
+SELECT * FROM org ORDER BY lvl
+OPTION (MAXRECURSION 1000);                      -- default limit is 100 levels` } },
+    "Generate numbers / dates": { v: { sqlserver: `WITH nums AS (
+  SELECT 1 AS n
+  UNION ALL
+  SELECT n + 1 FROM nums WHERE n < 10        -- stop condition!
+)
+SELECT * FROM nums;
+-- SQL Server 2022 shortcut: SELECT value FROM GENERATE_SERIES(1, 10);` } }
+  },
+  procs: {
+    "MySQL procedure": { only: ["mysql"] },
+    "MySQL function": { only: ["mysql"] },
+    "PostgreSQL function (plpgsql)": { only: ["postgres"] },
+    add: [{ label: "SQL Server procedure", only: ["sqlserver"], sql: `CREATE PROCEDURE get_dept_total
+  @dept  NVARCHAR(20),
+  @total DECIMAL(12,2) OUTPUT
+AS
+BEGIN
+  SET NOCOUNT ON;
+  IF NOT EXISTS (SELECT 1 FROM employees WHERE dept = @dept)
+    THROW 50000, 'unknown dept', 1;
+  SELECT @total = SUM(salary) FROM employees WHERE dept = @dept;
+END;
+GO
+DECLARE @t DECIMAL(12,2);
+EXEC get_dept_total @dept = 'Eng', @total = @t OUTPUT;
+SELECT @t;` }, { label: "SQL Server function", only: ["sqlserver"], sql: `CREATE FUNCTION dbo.getNthHighestSalary(@N INT) RETURNS INT
+AS
+BEGIN
+  RETURN (SELECT DISTINCT salary FROM Employee
+          ORDER BY salary DESC OFFSET @N - 1 ROWS FETCH NEXT 1 ROWS ONLY);
+END;
+GO
+SELECT dbo.getNthHighestSalary(2);     -- scalar functions need the schema prefix` }]
+  },
+  triggers: {
+    "MySQL": { only: ["mysql"] },
+    "PostgreSQL (function + trigger)": { only: ["postgres"] },
+    add: [{ label: "SQL Server", only: ["sqlserver"], sql: `-- fires once per STATEMENT; old rows in "deleted", new rows in "inserted"
+CREATE TRIGGER trg_audit ON employees
+AFTER UPDATE AS
+BEGIN
+  SET NOCOUNT ON;
+  INSERT INTO salary_audit (emp_id, old_salary, new_salary)
+  SELECT d.id, d.salary, i.salary
+  FROM deleted d JOIN inserted i ON i.id = d.id
+  WHERE d.salary <> i.salary;
+END;
+GO
+-- no BEFORE triggers: validate with INSTEAD OF (or a CHECK constraint)
+CREATE TRIGGER trg_validate ON employees
+INSTEAD OF INSERT AS
+BEGIN
+  IF EXISTS (SELECT 1 FROM inserted WHERE salary < 0)
+    THROW 50001, 'salary cannot be negative', 1;
+  INSERT INTO employees (id, name, salary) SELECT id, name, salary FROM inserted;
+END;` }]
+  }
+};

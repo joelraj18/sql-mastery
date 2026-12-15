@@ -1705,7 +1705,8 @@ END;
 -- Query SQL (right panel)
 CALL give_raise('Eng', 10, @n);
 SELECT @n AS rows_updated;
-SELECT * FROM employees ORDER BY id;`,
+SELECT * FROM employees ORDER BY id;
+-- CALL give_raise('Eng', 80, @n);   -- should fail: pct out of range`,
     alt: [{ label: "PostgreSQL version", sql: `CREATE TABLE employees (id INT PRIMARY KEY, name TEXT, dept TEXT, salary NUMERIC(10,2));
 INSERT INTO employees VALUES (1,'Asha','Eng',100000),(2,'Ben','Eng',90000),(3,'Cara','Sales',60000);
 
@@ -1729,7 +1730,8 @@ END;
 $$;
 
 SELECT give_raise('Eng', 10);
-SELECT * FROM employees ORDER BY id;` }],
+SELECT * FROM employees ORDER BY id;
+-- SELECT give_raise('Eng', 80);   -- should fail: pct out of range` }],
     gotchas: ["If your tool splits statements on `;` (mysql CLI, Workbench) and errors inside the body, wrap it: `DELIMITER $$` … `END $$` `DELIMITER ;`.", "Function vs procedure: a function RETURNS a value and is used in SELECT; a procedure is CALLed and can have OUT params and transactions."]
   },
   {

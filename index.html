@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SQL Mastery: 10-Week Roadmap</title>
-  <meta name="description" content="99 hand-picked SQL interview problems from basics to advanced, with solutions, patterns to memorise and interactive visualizations.">
+  <meta name="description" content="99 hand-picked SQL interview problems from basics to advanced: solutions in MySQL, PostgreSQL and SQL Server, a step-by-step visualizer for every problem, patterns to memorise and a study-group board.">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><ellipse cx='32' cy='14' rx='22' ry='8' fill='%232563eb'/><path d='M10 14v36c0 4.4 9.8 8 22 8s22-3.6 22-8V14' fill='none' stroke='%232563eb' stroke-width='5'/><path d='M10 32c0 4.4 9.8 8 22 8s22-3.6 22-8' fill='none' stroke='%232563eb' stroke-width='5'/></svg>">
   <link rel="stylesheet" href="assets/css/style.css">
   <script>
@@ -28,8 +28,18 @@
         <a href="#patterns" data-tab="patterns">Code to Remember</a>
         <a href="#visuals"  data-tab="visuals">Visualizations</a>
         <a href="#review"   data-tab="review">Review</a>
+        <a href="#group"    data-tab="group">Group</a>
       </nav>
       <div class="topbar-right">
+        <label class="dialect-pick" title="SQL dialect for every solution and snippet">
+          <span class="sr-only">SQL dialect</span>
+          <select id="dialect">
+            <option value="auto" title="MySQL for LeetCode, PostgreSQL for DataLemur">Auto dialect</option>
+            <option value="mysql">MySQL</option>
+            <option value="postgres">PostgreSQL</option>
+            <option value="sqlserver">SQL Server</option>
+          </select>
+        </label>
         <div class="search-wrap">
           <input id="search" type="search" placeholder="Search problems, tags…  ( / )" autocomplete="off" aria-label="Search problems">
         </div>
@@ -37,6 +47,7 @@
           <div class="progress-bar"><div id="progress-fill"></div></div>
           <span id="progress-text">0/0</span>
         </div>
+        <a id="me-chip" class="me-chip" href="#group"></a>
         <button id="theme-toggle" class="icon-btn" title="Toggle dark mode" aria-label="Toggle dark mode">
           <svg class="i-sun" viewBox="0 0 24 24" width="18" height="18"><circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
           <svg class="i-moon" viewBox="0 0 24 24" width="18" height="18"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
@@ -50,6 +61,7 @@
     <section id="view-patterns" class="view" hidden></section>
     <section id="view-visuals"  class="view" hidden></section>
     <section id="view-review"   class="view" hidden></section>
+    <section id="view-group"    class="view" hidden></section>
   </main>
 
   <!-- floating 15-minute timer -->
@@ -66,16 +78,21 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <footer class="footer">
-    <p>Progress, stars and notes are saved in your browser (localStorage). LeetCode solutions use MySQL; DataLemur solutions use PostgreSQL.
+    <p>Progress, stars and notes are saved in your browser. Every solution is available in MySQL, PostgreSQL and SQL Server (pick at the top; "Auto" = MySQL for LeetCode, PostgreSQL for DataLemur), each checked on the real engine.
       <button id="export-btn" class="linklike">Export progress</button> ·
       <label class="linklike" for="import-file">Import</label><input id="import-file" type="file" accept="application/json" hidden> ·
       <button id="reset-btn" class="linklike danger">Reset</button>
     </p>
   </footer>
 
+  <script src="assets/js/config.js"></script>
   <script src="assets/js/data.js"></script>
+  <script src="assets/js/solutions.js"></script>
+  <script src="assets/js/seeds.js"></script>
   <script src="assets/js/patterns.js"></script>
   <script src="assets/js/visuals.js"></script>
+  <script src="assets/js/lab.js"></script>
+  <script src="assets/js/group.js"></script>
   <script src="assets/js/app.js"></script>
 </body>
 </html>

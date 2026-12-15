@@ -31,6 +31,9 @@
   }
 
   const V = [];
+  let vennSeq = 0;
+  const dialect = () => (window.SQLM_dialect ? window.SQLM_dialect() : "auto");
+  const DNAME = { mysql: "MySQL", postgres: "PostgreSQL", sqlserver: "SQL Server" };
 
   /* ------------------------------------------------------------------ */
   V.push({
@@ -104,16 +107,17 @@
         if (m === "right" || m === "full") ord.forEach((o) => { if (!cust.some((c) => c[0] === o[1])) out.push([null, null, ...o]); });
         return out;
       }
+      const uid = "vj" + (++vennSeq);   // unique ids: several copies can be on one page
       const venn = (on) => `
         <svg class="venn" viewBox="0 0 240 170" role="img" aria-label="Venn diagram">
           <defs>
-            <mask id="vjL"><rect width="240" height="170" fill="white"/><circle cx="148" cy="78" r="62" fill="black"/></mask>
-            <mask id="vjR"><rect width="240" height="170" fill="white"/><circle cx="92" cy="78" r="62" fill="black"/></mask>
-            <clipPath id="vjB"><circle cx="148" cy="78" r="62"/></clipPath>
+            <mask id="${uid}L"><rect width="240" height="170" fill="white"/><circle cx="148" cy="78" r="62" fill="black"/></mask>
+            <mask id="${uid}R"><rect width="240" height="170" fill="white"/><circle cx="92" cy="78" r="62" fill="black"/></mask>
+            <clipPath id="${uid}B"><circle cx="148" cy="78" r="62"/></clipPath>
           </defs>
-          <circle class="fill ${on.includes("l") ? "on" : ""}" cx="92" cy="78" r="62" mask="url(#vjL)"/>
-          <circle class="fill ${on.includes("r") ? "on" : ""}" cx="148" cy="78" r="62" mask="url(#vjR)"/>
-          <circle class="fill ${on.includes("b") ? "on" : ""}" cx="92" cy="78" r="62" clip-path="url(#vjB)"/>
+          <circle class="fill ${on.includes("l") ? "on" : ""}" cx="92" cy="78" r="62" mask="url(#${uid}L)"/>
+          <circle class="fill ${on.includes("r") ? "on" : ""}" cx="148" cy="78" r="62" mask="url(#${uid}R)"/>
+          <circle class="fill ${on.includes("b") ? "on" : ""}" cx="92" cy="78" r="62" clip-path="url(#${uid}B)"/>
           ${mode === "cross" ? `<rect x="30" y="16" width="180" height="124" rx="10" class="fill on" style="opacity:.25"/>` : ""}
           <circle class="c" cx="92" cy="78" r="62"/><circle class="c" cx="148" cy="78" r="62"/>
           <text x="52" y="164">customers</text><text x="150" y="164">orders</text>
@@ -494,6 +498,200 @@
           <div class="viz-explain"><b>${res.filter((x) => x === T).length} of ${rows.length}</b> rows kept. ${esc(C[ck].n)}</div>`;
       };
       onSeg(el, "cond", (v) => { ck = v; draw(); });
+      draw();
+    }
+  });
+
+  /* ------------------------------------------------------------------ */
+  V.push({
+    id: "v-condagg", title: "Conditional aggregation: many counters in one pass",
+    blurb: "Each row is turned into small numbers by `CASE` (1/0, or the amount), then `SUM` adds them up per group. Pick a syntax: they all compute the same thing.",
+    render(el) {
+      const data = [[121, "US", "approved", 1000], [122, "US", "declined", 2000], [123, "US", "approved", 2000], [124, "DE", "approved", 2000], [125, "DE", "declined", 500], [126, "DE", "approved", 300]];
+      const SYN = {
+        case: ["Portable CASE", "SUM(CASE WHEN state = 'approved' THEN 1 ELSE 0 END)      AS approved_count,\n       SUM(CASE WHEN state = 'approved' THEN amount ELSE 0 END) AS approved_amount"],
+        filter: ["PostgreSQL FILTER", "COUNT(*)    FILTER (WHERE state = 'approved') AS approved_count,\n       SUM(amount) FILTER (WHERE state = 'approved') AS approved_amount"],
+        bool: ["MySQL boolean", "SUM(state = 'approved')                     AS approved_count,   -- TRUE = 1\n       SUM(IF(state = 'approved', amount, 0))      AS approved_amount"],
+        iif: ["SQL Server IIF", "SUM(IIF(state = 'approved', 1, 0))          AS approved_count,\n       SUM(IIF(state = 'approved', amount, 0))     AS approved_amount"],
+      };
+      const d = dialect();
+      let syn = d === "postgres" ? "filter" : d === "mysql" ? "bool" : d === "sqlserver" ? "iif" : "case";
+      let pick = null;
+      const color = { US: "g1", DE: "g2" };
+      const draw = () => {
+        const rows = data.map((r) => [...r, r[2] === "approved" ? 1 : 0, r[2] === "approved" ? r[3] : 0]);
+        const out = ["DE", "US"].map((c) => {
+          const g = rows.filter((r) => r[1] === c);
+          return [c, g.length, g.reduce((a, r) => a + r[4], 0), g.reduce((a, r) => a + r[3], 0), g.reduce((a, r) => a + r[5], 0)];
+        });
+        el.innerHTML = `
+          <div class="viz-controls">${seg("syn", Object.keys(SYN).map((k) => [k, SYN[k][0]]), syn)}</div>
+          <div class="viz-grid" style="grid-template-columns: minmax(300px,1.4fr) 40px minmax(260px,1fr)">
+            ${table("transactions + what CASE produces per row", ["id", "country", "state", "amount", "→ count", "→ amount"], rows, {
+              cellClass: (i, j, r) => (j === 1 ? color[r[1]] : "") + (j >= 4 ? (r[j] ? " hl-cell" : " dimcell") : ""),
+              rowClass: (i, r) => (pick && r[1] !== pick ? "dim" : ""), rowAttr: (i, r) => `data-pick="${r[1]}" style="cursor:pointer"` })}
+            <div class="arrow">→</div>
+            ${table("GROUP BY country", ["country", "trans_count", "approved_count", "total", "approved_amount"], out, {
+              cellClass: (i, j, r) => (j === 0 ? color[r[0]] : "") + (j === 2 || j === 4 ? " hl-cell" : ""), rowClass: (i, r) => (pick && r[0] !== pick ? "dim" : "") })}
+          </div>
+          <div class="viz-explain">${pick ? `Rows of <b>${pick}</b>: add up the highlighted columns and you get its output row.` : "Click a row to follow one country."} One scan of the table gives every metric; no self-join, no subquery per metric.</div>
+          ${sqlBox(`SELECT country,\n       COUNT(*)    AS trans_count,\n       ${SYN[syn][1]}\nFROM transactions\nGROUP BY country;`)}`;
+      };
+      onSeg(el, "syn", (v) => { syn = v; draw(); });
+      el.addEventListener("click", (e) => { const r = e.target.closest("[data-pick]"); if (r) { pick = pick === r.dataset.pick ? null : r.dataset.pick; draw(); } });
+      draw();
+    }
+  });
+
+  /* ------------------------------------------------------------------ */
+  V.push({
+    id: "v-rates", title: "Rates & division: the same SQL, three answers",
+    blurb: "Integer division is the #1 silent bug in rate questions. Move the sliders and compare what each database returns for the same expression.",
+    render(el) {
+      let n = 1, d = 3;
+      const fx = (x, k) => (Number.isFinite(x) ? x.toFixed(k) : "");
+      // exact a / b with k decimals (rounded), like a database's NUMERIC division
+      const exact = (a, b, k) => {
+        let q = Math.floor(a / b), r = a % b, digs = "";
+        for (let i = 0; i <= k; i++) { r *= 10; digs += Math.floor(r / b); r %= b; }
+        let n = BigInt(String(q) + digs); n = (n + 5n) / 10n;
+        const str = n.toString().padStart(k + 1, "0");
+        return str.slice(0, -k) + "." + str.slice(-k);
+      };
+      const trunc = (x) => String(Math.trunc(x));
+      const draw = () => {
+        const z = d === 0;
+        const ERR = '<span class="err">ERROR: division by zero</span>', NUL = '<span class="null">NULL</span>';
+        const R = [
+          ["n / d", z ? NUL : fx(n / d, 4), z ? ERR : trunc(n / d), z ? ERR : trunc(n / d), "Two integers: PostgreSQL and SQL Server throw away the fraction!"],
+          ["n * 1.0 / d", z ? NUL : fx(n / d, 5), z ? ERR : exact(n, d, 20), z ? ERR : fx(n / d, 6), "Multiply by 1.0 first: decimal maths everywhere."],
+          ["ROUND(100.0 * n / d, 2)", z ? NUL : fx(100 * n / d, 2), z ? ERR : fx(100 * n / d, 2), z ? ERR : fx(Math.round(10000 * n / d) / 100, 6), "SQL Server keeps the scale: 33.330000 (same value)."],
+          ["AVG(flag)  (n ones in d rows)", z ? NUL : fx(n / d, 4), z ? NUL : exact(n, d, 20), z ? NUL : trunc(n / d), "SQL Server: AVG of an INT column is an INT. Use AVG(flag * 1.0)."],
+          ["n / NULLIF(d, 0)", z ? NUL : fx(n / d, 4), z ? NUL : trunc(n / d), z ? NUL : trunc(n / d), "NULLIF turns a zero denominator into NULL instead of an error."],
+        ];
+        const cur = dialect();
+        const col = { mysql: 1, postgres: 2, sqlserver: 3 }[cur];
+        el.innerHTML = `
+          <div class="viz-controls">
+            <label class="mini-label">n = <b>${n}</b> <input type="range" min="0" max="10" value="${n}" data-r="n"></label>
+            <label class="mini-label">d = <b>${d}</b> <input type="range" min="0" max="10" value="${d}" data-r="d"></label>
+          </div>
+          <div class="vt-wrap"><table class="vt rates"><thead><tr><th>expression (n, d are INT)</th><th class="${col === 1 ? "cur" : ""}">MySQL</th><th class="${col === 2 ? "cur" : ""}">PostgreSQL</th><th class="${col === 3 ? "cur" : ""}">SQL Server</th><th>why</th></tr></thead>
+          <tbody>${R.map((r) => `<tr><td><code>${esc(r[0])}</code></td>${[1, 2, 3].map((j) => `<td class="${col === j ? "cur" : ""}">${r[j]}</td>`).join("")}<td class="why">${r[4]}</td></tr>`).join("")}</tbody></table></div>
+          <div class="viz-explain">Rule of thumb that works in every dialect: <code>ROUND(100.0 * SUM(CASE WHEN … THEN 1 ELSE 0 END) / COUNT(*), 2)</code>.</div>`;
+      };
+      el.addEventListener("input", (e) => { if (e.target.dataset.r) { if (e.target.dataset.r === "n") n = +e.target.value; else d = +e.target.value; draw(); } });
+      draw();
+    }
+  });
+
+  /* ------------------------------------------------------------------ */
+  V.push({
+    id: "v-dml", title: "Writes: DELETE, UPDATE and triggers, before → after",
+    blurb: "Write statements change the table instead of returning rows. Pick one and compare the table before and after; the SQL follows the dialect you selected at the top.",
+    render(el) {
+      const person = [[1, "john@example.com"], [2, "bob@example.com"], [3, "john@example.com"], [4, "amy@example.com"], [5, "bob@example.com"]];
+      const salary = [[1, "A", "m", 2500], [2, "B", "f", 1500], [3, "C", "m", 5500], [4, "D", "f", 500]];
+      let mode = "delete", emp = [[1, "Asha", 100000], [2, "Ben", 90000]], audit = [], lastAudit = -1, err = "";
+      const D = () => { const x = dialect(); return x === "auto" ? "mysql" : x; };
+      const SQL = {
+        delete: {
+          mysql: "DELETE p1\nFROM Person p1\nJOIN Person p2\n  ON p1.email = p2.email AND p1.id > p2.id;",
+          postgres: "DELETE FROM Person p1\nUSING Person p2\nWHERE p1.email = p2.email AND p1.id > p2.id;",
+          sqlserver: "WITH d AS (\n  SELECT *, ROW_NUMBER() OVER (PARTITION BY email ORDER BY id) AS rn\n  FROM Person\n)\nDELETE FROM d WHERE rn > 1;      -- delete through the CTE",
+        },
+        update: {
+          mysql: "UPDATE Salary\nSET sex = CASE sex WHEN 'm' THEN 'f' ELSE 'm' END;",
+          postgres: "UPDATE Salary\nSET sex = CASE sex WHEN 'm' THEN 'f' ELSE 'm' END;",
+          sqlserver: "UPDATE Salary\nSET sex = IIF(sex = 'm', 'f', 'm');",
+        },
+        trigger: {
+          mysql: "CREATE TRIGGER trg_salary_audit\nAFTER UPDATE ON employees\nFOR EACH ROW\nBEGIN\n  IF NOT (OLD.salary <=> NEW.salary) THEN\n    INSERT INTO salary_audit (emp_id, old_salary, new_salary)\n    VALUES (OLD.id, OLD.salary, NEW.salary);\n  END IF;\nEND;",
+          postgres: "CREATE FUNCTION log_salary_change() RETURNS TRIGGER LANGUAGE plpgsql AS $$\nBEGIN\n  IF NEW.salary IS DISTINCT FROM OLD.salary THEN\n    INSERT INTO salary_audit (emp_id, old_salary, new_salary)\n    VALUES (OLD.id, OLD.salary, NEW.salary);\n  END IF;\n  RETURN NEW;\nEND; $$;\n\nCREATE TRIGGER trg_salary_audit AFTER UPDATE ON employees\nFOR EACH ROW EXECUTE FUNCTION log_salary_change();",
+          sqlserver: "CREATE TRIGGER trg_salary_audit ON employees\nAFTER UPDATE AS\nBEGIN\n  SET NOCOUNT ON;              -- fires once per statement:\n  INSERT INTO salary_audit (emp_id, old_salary, new_salary)\n  SELECT d.id, d.salary, i.salary\n  FROM deleted d JOIN inserted i ON i.id = d.id\n  WHERE d.salary <> i.salary;\nEND;",
+        },
+      };
+      const draw = () => {
+        let left = "", right = "", note = "";
+        if (mode === "delete") {
+          const keep = person.map((r) => !person.some((o) => o[1] === r[1] && o[0] < r[0]));
+          left = table("Person (before)", ["id", "email"], person, { rowClass: (i) => (keep[i] ? "" : "gone") });
+          right = table("Person (after)", ["id", "email"], person.filter((_, i) => keep[i]));
+          note = "Each row whose email already appears with a <b>smaller id</b> is deleted (struck out). Rows 3 and 5 go.";
+        } else if (mode === "update") {
+          left = table("Salary (before)", ["id", "name", "sex", "salary"], salary);
+          right = table("Salary (after)", ["id", "name", "sex", "salary"], salary.map((r) => [r[0], r[1], r[2] === "m" ? "f" : "m", r[3]]), { cellClass: (i, j) => (j === 2 ? "changed" : "") });
+          note = "One UPDATE, no temp table: the CASE is evaluated for every row using its <b>old</b> value.";
+        } else {
+          left = table("employees", ["id", "name", "salary"], emp) +
+            `<div class="viz-controls" style="margin-top:8px"><button class="btn small primary" data-act="raise">UPDATE … salary * 1.1 WHERE id = 1</button>
+             <button class="btn small" data-act="noop">UPDATE … salary = salary (no change)</button><button class="btn small ghost" data-act="bad">INSERT salary −5</button></div>`;
+          right = table("salary_audit (written by the trigger)", ["audit_id", "emp_id", "old_salary", "new_salary"], audit, { rowClass: (i) => (i === lastAudit ? "added" : "") });
+          note = err ? `<span class="err">${esc(err)}</span>` : "You only run the UPDATE; the trigger writes the audit row by itself. A no-op update logs nothing because the trigger compares old and new.";
+        }
+        el.innerHTML = `
+          <div class="viz-controls">${seg("dml", [["delete", "DELETE duplicates"], ["update", "UPDATE with CASE"], ["trigger", "AFTER UPDATE trigger"]], mode)}
+            <span class="mini-label">SQL shown in <b>${DNAME[D()]}</b></span></div>
+          <div class="viz-grid" style="grid-template-columns: minmax(240px,1fr) 40px minmax(240px,1fr)">
+            <div>${left}</div><div class="arrow">→</div><div>${right}</div>
+          </div>
+          <div class="viz-explain">${note}</div>
+          ${sqlBox(SQL[mode][D()])}`;
+      };
+      onSeg(el, "dml", (v) => { mode = v; err = ""; draw(); });
+      el.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-act]"); if (!b) return;
+        err = "";
+        if (b.dataset.act === "raise") { const old = emp[0][2]; emp = emp.map((r) => (r[0] === 1 ? [1, r[1], Math.round(r[2] * 1.1)] : r)); audit.push([audit.length + 1, 1, old, emp[0][2]]); lastAudit = audit.length - 1; }
+        if (b.dataset.act === "noop") lastAudit = -1;
+        if (b.dataset.act === "bad") err = "ERROR: salary cannot be negative  (the BEFORE INSERT / INSTEAD OF trigger rejected the row)";
+        draw();
+      });
+      draw();
+    }
+  });
+
+  /* ------------------------------------------------------------------ */
+  V.push({
+    id: "v-dates", title: "Date maths in MySQL, PostgreSQL and SQL Server",
+    blurb: "Same question, three spellings. Change the dates and see the expression for each dialect and the value it returns. The column for the dialect you picked at the top is highlighted.",
+    render(el) {
+      let a = "2024-03-15", b = "2024-02-27", nd = 7;
+      const D = (s) => new Date(s + "T00:00:00Z");
+      const iso = (x) => x.toISOString().slice(0, 10);
+      const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+      const draw = () => {
+        const A = D(a), B = D(b);
+        const add = new Date(A); add.setUTCDate(add.getUTCDate() + nd);
+        const R = [
+          ["Add N days", `DATE_ADD(a, INTERVAL ${nd} DAY)`, `a + INTERVAL '${nd} days'  /  a + ${nd}`, `DATEADD(day, ${nd}, a)`, iso(add)],
+          ["Days between (a − b)", "DATEDIFF(a, b)", "a - b", "DATEDIFF(day, b, a)", String(Math.round((A - B) / 864e5))],
+          ["First of month", "DATE_FORMAT(a, '%Y-%m-01')", "DATE_TRUNC('month', a)", "DATETRUNC(month, a)", `${a.slice(0, 7)}-01`],
+          ["'YYYY-MM' label", "DATE_FORMAT(a, '%Y-%m')", "TO_CHAR(a, 'YYYY-MM')", "FORMAT(a, 'yyyy-MM')", a.slice(0, 7)],
+          ["'Mon-YYYY' label", "DATE_FORMAT(a, '%b-%Y')", "TO_CHAR(a, 'Mon-YYYY')", "FORMAT(a, 'MMM-yyyy')", `${MON[A.getUTCMonth()]}-${A.getUTCFullYear()}`],
+          ["Year / month number", "YEAR(a), MONTH(a)", "EXTRACT(YEAR FROM a), EXTRACT(MONTH FROM a)", "YEAR(a), MONTH(a)", `${A.getUTCFullYear()}, ${A.getUTCMonth() + 1}`],
+          ["Same day last month", "a - INTERVAL 1 MONTH", "a - INTERVAL '1 month'", "DATEADD(month, -1, a)", (() => { const x = new Date(A); const day = x.getUTCDate(); x.setUTCDate(1); x.setUTCMonth(x.getUTCMonth() - 1); const last = new Date(Date.UTC(x.getUTCFullYear(), x.getUTCMonth() + 1, 0)).getUTCDate(); x.setUTCDate(Math.min(day, last)); return iso(x); })()],
+          ["Day of week", "DAYOFWEEK(a)  -- 1 = Sun", "EXTRACT(DOW FROM a)  -- 0 = Sun", "DATEPART(weekday, a)  -- 1 = Sun*", `${A.getUTCDay() + 1} / ${A.getUTCDay()} / ${A.getUTCDay() + 1}`],
+        ];
+        const col = { mysql: 1, postgres: 2, sqlserver: 3 }[dialect()];
+        el.innerHTML = `
+          <div class="viz-controls">
+            <label class="mini-label">a <input type="date" value="${a}" data-d="a"></label>
+            <label class="mini-label">b <input type="date" value="${b}" data-d="b"></label>
+            <label class="mini-label">N = <b>${nd}</b> <input type="range" min="1" max="60" value="${nd}" data-d="n"></label>
+          </div>
+          <div class="vt-wrap"><table class="vt rates"><thead><tr><th>task</th><th class="${col === 1 ? "cur" : ""}">MySQL</th><th class="${col === 2 ? "cur" : ""}">PostgreSQL</th><th class="${col === 3 ? "cur" : ""}">SQL Server</th><th>result</th></tr></thead>
+          <tbody>${R.map((r) => `<tr><td>${esc(r[0])}</td>${[1, 2, 3].map((j) => `<td class="${col === j ? "cur" : ""}"><code>${esc(r[j])}</code></td>`).join("")}<td><b>${esc(r[4])}</b></td></tr>`).join("")}</tbody></table></div>
+          <div class="viz-explain">Careful with argument order: MySQL <code>DATEDIFF(later, earlier)</code> but SQL Server <code>DATEDIFF(day, earlier, later)</code>. *SQL Server's weekday numbering depends on <code>SET DATEFIRST</code>.</div>`;
+      };
+      el.addEventListener("input", (e) => {
+        const k = e.target.dataset.d; if (!k) return;
+        if (k === "a" && e.target.value) a = e.target.value;
+        if (k === "b" && e.target.value) b = e.target.value;
+        if (k === "n") nd = +e.target.value;
+        if (k === "n") draw(); 
+      });
+      el.addEventListener("change", (e) => { if (e.target.dataset.d === "a" || e.target.dataset.d === "b") draw(); });
       draw();
     }
   });

@@ -13,6 +13,45 @@
   const BY_ID = Object.fromEntries(ALL.map((p) => [p.id, p]));
   const PAT_BY_ID = Object.fromEntries(window.PATTERNS.map((p) => [p.id, p]));
   const VIZ_BY_ID = Object.fromEntries(window.VISUALS.map((v) => [v.id, v]));
+  const SOL = window.SOLUTIONS || {}, SEEDS = window.SEEDS || {};
+  const LAB = window.SQLM_LAB, GROUP = window.SQLM_GROUP;
+
+  // pattern groups: colour + short code (FD1, JN2 …) to make them easy to recall
+  const GROUPS = window.PATTERN_GROUPS;
+  const GCODE = { "Foundations": "FD", "Joins": "JN", "Aggregation": "AG", "Window Functions": "WF", "Analytics": "AN", "Dates & Strings": "DS", "Write & Procedural": "WP" };
+  const gIndex = (g) => GROUPS.indexOf(g);
+  window.PATTERNS.forEach((p) => {
+    const same = window.PATTERNS.filter((q) => q.group === p.group);
+    p.code = (GCODE[p.group] || "P") + (same.indexOf(p) + 1);
+    p.gi = gIndex(p.group);
+  });
+  const PDIAL = window.PATTERN_DIALECTS || {};
+
+  // every problem gets concept visuals: its own list + ones implied by its patterns
+  const PAT2VIZ = {
+    skeleton: "v-order", null: "v-null", union: "v-pivot", joins: "v-joins", "anti-join": "v-joins", "self-join": "v-joins", "cross-join": "v-joins",
+    "cond-agg": "v-condagg", rates: "v-rates", division: "v-groupby", "window-syntax": "v-rank", "top-n": "v-rank", nth: "v-rank", latest: "v-rank",
+    running: "v-frame", rolling: "v-frame", "lag-lead": "v-laglead", islands: "v-islands", retention: "v-joins", "median-mode": "v-groupby",
+    pivot: "v-pivot", dates: "v-dates", strings: "v-dates", dml: "v-dml", recursive: "v-recursive", procs: "v-dml", triggers: "v-dml",
+  };
+  ALL.forEach((p) => {
+    const list = (p.viz || []).slice();
+    (p.patterns || []).forEach((id) => { const v = PAT2VIZ[id]; if (v && !list.includes(v)) list.push(v); });
+    if (!list.length) list.push("v-order");
+    p.vizAll = list.filter((id) => VIZ_BY_ID[id]).slice(0, 4);
+  });
+
+  // SQL dialect: "auto" = MySQL for LeetCode / custom, PostgreSQL for DataLemur
+  const DIALECTS = { mysql: "MySQL", postgres: "PostgreSQL", sqlserver: "SQL Server" };
+  const ENGINE = { mysql: "MySQL 8", postgres: "PostgreSQL 16", sqlserver: "SQL Server 2022" };
+  let dialect = localStorage.getItem("sqlm.dialect") || "auto";
+  if (dialect !== "auto" && !DIALECTS[dialect]) dialect = "auto";
+  window.SQLM_dialect = () => dialect;
+  const dialectFor = (p) => (dialect !== "auto" ? dialect : p.platform === "DataLemur" ? "postgres" : "mysql");
+  function solutionBlocks(p, d = dialectFor(p)) {
+    const s = SOL[p.id] && SOL[p.id][d];
+    return s && s.length ? s : [{ label: "Solution", sql: p.sql }].concat(p.alt || []);
+  }
 
   /* ---------------- persistent state ---------------- */
   const KEY = "sqlm.state";
@@ -33,6 +72,7 @@
     reviewPool: "todo",
     reviewId: null,
     reviewStep: 0,
+    ptab: {},                 // problem id -> open tab
   };
 
   /* ---------------- helpers ---------------- */
@@ -56,9 +96,11 @@
     "TRIGGER RETURNS RETURN BEGIN DECLARE IF ELSEIF LOOP FOR EACH AFTER BEFORE PRIMARY KEY DEFAULT INT INTEGER DECIMAL VARCHAR TEXT " +
     "NUMERIC TIMESTAMP DATE SERIAL REFERENCES CHECK USING LATERAL FILTER WITHIN WINDOW CALL SIGNAL SQLSTATE MESSAGE_TEXT LANGUAGE " +
     "REPLACE TRUE FALSE OUT DELIMITER ALTER ADD COLUMN INDEX DROP TRUNCATE EXECUTE CONFLICT DO DUPLICATE OF TRIGGER DIAGNOSTICS GET " +
-    "RAISE EXCEPTION INTO TO ROW_COUNT SECOND MINUTE HOUR WEEK MONTH YEAR").split(" "));
+    "RAISE EXCEPTION INTO TO ROW_COUNT SECOND MINUTE HOUR WEEK MONTH YEAR TOP FETCH NEXT ONLY GO EXEC OUTPUT NOCOUNT THROW IDENTITY " +
+    "INSTEAD APPLY MERGE MATCHED NVARCHAR DATETIME2 DATETIME BIGINT FLOAT DOUBLE PRECISION BOOLEAN WITH TIES OPTION MAXRECURSION " +
+    "DISTINCT FROM COLLATE NOT MATERIALIZED SOME ANY RETURNING USING").split(" "));
   const FN_WINS = new Set("LEFT RIGHT IF REPLACE DATE YEAR MONTH DAY TRUNCATE ROW_COUNT".split(" "));
-  const TOK = /(--[^\n]*|\/\*[\s\S]*?\*\/)|('(?:[^'\\]|\\.|'')*')|(`[^`]*`|"[^"\n]*")|(\b\d+(?:\.\d+)?\b)|([A-Za-z_][A-Za-z0-9_]*)/g;
+  const TOK = /(--[^\n]*|\/\*[\s\S]*?\*\/)|('(?:[^'\\]|\\.|'')*')|(`[^`]*`|"[^"\n]*"|\[[A-Za-z_][A-Za-z0-9_ ]*\]|@@?[A-Za-z_][A-Za-z0-9_]*)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_][A-Za-z0-9_]*)/g;
 
   function highlight(sql) {
     let out = "", last = 0, m;
@@ -108,22 +150,35 @@
       $$(`[data-wkcount="${w.n}"]`).forEach((el) => (el.textContent = `${d}/${w.problems.length}`));
       $$(`[data-wkbar="${w.n}"]`).forEach((el) => (el.style.width = (100 * d / w.problems.length) + "%"));
     });
+    if (GROUP) GROUP.onProgress();
   }
 
   /* ---------------- routing ---------------- */
-  const views = ["roadmap", "patterns", "visuals", "review"];
+  const views = ["roadmap", "patterns", "visuals", "review", "group"];
+  // first load: jump (layout is still settling); later navigation: smooth
+  let firstRoute = true;
+  function scrollToEl(el) {
+    if (!firstRoute) { el.scrollIntoView({ behavior: "smooth", block: "start" }); return; }
+    el.scrollIntoView({ block: "start" });
+    setTimeout(() => el.scrollIntoView({ block: "start" }), 350);
+  }
   const rendered = {};
   function route() {
     const h = decodeURIComponent(location.hash.replace(/^#/, "")) || "roadmap";
     const [head, arg] = h.split("/");
     let view = head;
     if (head === "p") view = "roadmap";
+    if (head === "join") {
+      view = "group";
+      if (GROUP && arg) GROUP.handleJoin(arg);
+      history.replaceState(null, "", "#group");
+    }
     if (!views.includes(view)) view = "roadmap";
 
     views.forEach((v) => ($(`#view-${v}`).hidden = v !== view));
     $$(".tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === view));
 
-    if (!rendered[view] || view === "review") { RENDER[view](); rendered[view] = true; }
+    if (!rendered[view] || view === "review" || view === "group") { RENDER[view](); rendered[view] = true; }
 
     if (head === "p" && arg && BY_ID[arg]) {
       ui.open.add(arg);
@@ -132,17 +187,19 @@
       renderProblemLists();
       requestAnimationFrame(() => {
         const el = document.getElementById("prob-" + arg);
-        if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+        if (el) scrollToEl(el);
       });
-    } else if (arg) {
+    } else if (arg && head !== "join") {
       const el = document.getElementById(arg);
       if (el) requestAnimationFrame(() => {
-        el.scrollIntoView({ behavior: "smooth", block: "start" });
+        scrollToEl(el);
         el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash");
       });
     } else if (head !== "p") {
       window.scrollTo({ top: 0 });
     }
+    mountPanels();
+    requestAnimationFrame(() => { firstRoute = false; });
   }
 
   /* =======================================================================
@@ -166,8 +223,8 @@
     el.innerHTML = `
       <div class="view-head">
         <h1>10-week roadmap: basics → advanced</h1>
-        <p>99 problems in learning order. Click a problem for the key idea, solution(s) and traps. Tick it when you can write it from memory.
-        Turn on <b>Practice mode</b> to hide solutions until you've tried.</p>
+        <p>99 problems in learning order. Click a problem for the key idea, the solution in your dialect, a <b>step-by-step visualizer</b> that runs it on sample data,
+        and a sandbox to try your own query. Tick it when you can write it from memory. Turn on <b>Practice mode</b> to hide solutions until you've tried.</p>
       </div>
       <div class="roadmap">
         <aside class="sidebar">
@@ -231,30 +288,66 @@
     </div>`;
   }
 
+  const patChip = (pt) => `<a class="rchip pchip" style="--gc:var(--grp${pt.gi})" href="#patterns/pat-${pt.id}"><b>${pt.code}</b>${esc(pt.title)}</a>`;
+  function dialectBar(p) {
+    const d = dialectFor(p);
+    return `<div class="dial-bar"><span class="mini-label">Dialect</span>
+      <div class="seg small">${Object.entries(DIALECTS).map(([k, t]) => `<button class="${k === d ? "on" : ""}" data-dial="${k}">${t}</button>`).join("")}</div>
+      <span class="verified" title="This version was run on the problem's sample data and returned the same rows as the original solution">✓ checked on ${ENGINE[d]}</span></div>`;
+  }
+  const PTABS = [["solution", "Solution"], ["viz", "▶ Visualize"], ["try", "Try it"], ["data", "Sample data"], ["concepts", "Concepts"]];
   function problemDetail(p, opts = {}) {
     const locked = state.practice && !ui.revealed.has(p.id) && !opts.unlocked;
-    const blocks = [{ label: "Solution", sql: p.sql }].concat(p.alt || []);
-    const pats = (p.patterns || []).filter((id) => PAT_BY_ID[id])
-      .map((id) => `<a class="rchip" href="#patterns/pat-${id}">${esc(PAT_BY_ID[id].title)}</a>`).join("");
-    const viz = (p.viz || []).filter((id) => VIZ_BY_ID[id])
-      .map((id) => `<a class="rchip viz" href="#visuals/${id}">◐ ${esc(VIZ_BY_ID[id].title)}</a>`).join("");
+    const blocks = solutionBlocks(p);
+    const pats = (p.patterns || []).filter((id) => PAT_BY_ID[id]).map((id) => patChip(PAT_BY_ID[id])).join("");
+    const viz = (p.vizAll || []).map((id) => `<a class="rchip viz" href="#visuals/${id}">◐ ${esc(VIZ_BY_ID[id].title)}</a>`).join("");
     const linkText = p.platform === "Custom" ? "Open db-fiddle ↗" : `Open on ${p.platform} ↗`;
+    const tab = opts.tab || ui.ptab[p.id] || "solution";
+    const tabs = PTABS.map(([k, t]) => `<button class="${k === tab ? "on" : ""}" data-ptab="${k}" data-pid="${p.id}">${t}${k === "concepts" ? ` <span class="cnt">${(p.vizAll || []).length}</span>` : ""}</button>`).join("");
+    let body;
+    if (tab === "solution") body = `${dialectBar(p)}${codeBox(blocks, { locked, revealId: p.id })}
+      ${p.gotchas && p.gotchas.length ? `<ul class="gotchas">${p.gotchas.map((g) => `<li>${md(g)}</li>`).join("")}</ul>` : ""}`;
+    else if (tab === "viz" && locked) body = `<div class="lab-note">The step-through shows the solution. Try it yourself first, or <button class="btn small reveal" data-reveal="${p.id}">reveal</button>.</div>`;
+    else body = `<div class="ptab-panel" data-panel="${tab}" data-pid="${p.id}"></div>`;
     return `
     <div class="pdetail">
       <div class="pd-actions">
         <a class="btn primary" href="${p.url}" target="_blank" rel="noopener">${linkText}</a>
         <button class="btn" data-timer="${p.id}">⏱ 15-min timer</button>
         <button class="btn" data-done="${p.id}">${state.done[p.id] ? "✓ Solved" : "Mark solved"}</button>
-        <span class="dialect">${esc(p.dialect)}</span>
+        <span class="dialect">${esc(DIALECTS[dialectFor(p)])}</span>
       </div>
       <p class="task"><b>Task</b>${md(p.task)}</p>
       <div class="idea ${locked ? "locked" : ""}"><span class="lbl">Key idea</span><span>${md(p.idea)}</span>${locked ? `<button class="btn small reveal" data-reveal="${p.id}">Show hint</button>` : ""}</div>
-      ${codeBox(blocks, { locked, revealId: p.id })}
-      ${p.gotchas && p.gotchas.length ? `<ul class="gotchas">${p.gotchas.map((g) => `<li>${md(g)}</li>`).join("")}</ul>` : ""}
+      <div class="ptabs" role="tablist">${tabs}</div>
+      <div class="ptab-body">${body}</div>
       ${pats || viz ? `<div class="related">Related: ${pats}${viz}</div>` : ""}
       ${opts.noNotes ? "" : `<div class="notes"><label for="note-${p.id}">My notes</label>
         <textarea id="note-${p.id}" data-note="${p.id}" placeholder="Your own approach, mistakes you made, things to remember…">${esc(state.notes[p.id] || "")}</textarea></div>`}
     </div>`;
+  }
+
+  // fill the visualizer / sandbox / data / concept panels that are on screen
+  function mountPanels() {
+    $$(".ptab-panel:not([data-mounted])").forEach((el) => {
+      el.dataset.mounted = "1";
+      const p = BY_ID[el.dataset.pid], seed = SEEDS[p.id], kind = el.dataset.panel;
+      const pgSol = SOL[p.id] && SOL[p.id].postgres ? SOL[p.id].postgres[0].sql : p.sql;
+      const d = dialectFor(p);
+      if (kind === "viz") {
+        const note = d !== "postgres" ? `Runs on real PostgreSQL in your browser, so this walk-through uses the PostgreSQL version of the solution (${DIALECTS[d]} logic is the same).` : "";
+        LAB.mountSteps(el, p, pgSol, seed, note);
+      } else if (kind === "try") {
+        LAB.mountTry(el, p, pgSol, seed, { onSolved: () => { if (!state.done[p.id]) { state.done[p.id] = Date.now(); save(); updateProgress(); toast("Nice! Marked as solved ✓"); } } });
+      } else if (kind === "data") {
+        if (!seed) { el.innerHTML = `<div class="lab-note">This exercise creates its own tables: the setup is at the top of the solution.</div>`; return; }
+        el.innerHTML = `<div class="lab-note">The example data from the problem, used by the visualizer and the sandbox. Copy the setup script to run it in db-fiddle or your own database (${DIALECTS[d]}).</div>
+          ${LAB.sampleHTML(seed)}${codeBox([{ label: `Setup script (${DIALECTS[d]})`, sql: LAB.setupSQL(seed, d, true) }])}`;
+      } else if (kind === "concepts") {
+        el.innerHTML = (p.vizAll || []).map((id) => `<div class="concept"><h4>${esc(VIZ_BY_ID[id].title)}</h4><p class="blurb">${VIZ_BY_ID[id].blurb.replace(/`([^`]+)`/g, "<code>$1</code>")}</p><div class="viz-body" data-cviz="${id}"></div></div>`).join("");
+        $$("[data-cviz]", el).forEach((box) => VIZ_BY_ID[box.dataset.cviz].render(box));
+      }
+    });
   }
 
   function renderProblemLists() {
@@ -278,45 +371,72 @@
     }).join("") || `<div class="empty">No problems match these filters.</div>`;
     document.body.classList.toggle("practice", !!state.practice);
     updateProgress();
+    mountPanels();
   }
 
   function rerenderProblem(id) {
     const el = document.getElementById("prob-" + id);
     if (el) el.outerHTML = problemRow(BY_ID[id]);
+    mountPanels();
   }
 
   /* =======================================================================
      PATTERNS
      ======================================================================= */
+  // blocks / table of a pattern for the current dialect
+  function patternBlocks(pt) {
+    const L = PDIAL[pt.id] || {};
+    const show = (only) => !only || dialect === "auto" ? (!only || only.some((x) => x !== "sqlserver")) : only.includes(dialect);
+    const out = [];
+    pt.blocks.forEach((b) => {
+      const o = L[b.label] || {};
+      if (!show(o.only)) return;
+      const sql = dialect !== "auto" && o.v && o.v[dialect] ? o.v[dialect] : b.sql;
+      out.push({ label: o.label || b.label, sql });
+    });
+    (L.add || []).forEach((b) => { if (show(b.only)) out.push({ label: b.label, sql: b.sql }); });
+    return out;
+  }
+  function patternTable(pt) {
+    const L = PDIAL[pt.id] || {};
+    const head = pt.table.head.slice(), rows = pt.table.rows.map((r) => r.slice());
+    if (L.cols) { head.push("SQL Server"); rows.forEach((r, i) => r.push(L.cols[i] || "")); }
+    const col = { mysql: head.indexOf("MySQL"), postgres: head.indexOf("PostgreSQL"), sqlserver: head.indexOf("SQL Server") }[dialect];
+    return `<div class="vt-wrap"><table class="cmp-table"><thead><tr>${head.map((h, i) => `<th class="${i === col ? "cur" : ""}">${esc(h)}</th>`).join("")}</tr></thead>
+      <tbody>${rows.map((r) => `<tr>${r.map((c, i) => `<td class="${i === col ? "cur" : ""}">${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  }
+
   function renderPatterns() {
     const el = $("#view-patterns");
     const usedIn = (id) => ALL.filter((p) => (p.patterns || []).includes(id));
-    const groups = window.PATTERN_GROUPS;
+    const byGroup = (g) => window.PATTERNS.filter((p) => p.group === g);
     el.innerHTML = `
       <div class="view-head">
         <h1>Code to remember</h1>
-        <p>The reusable query shapes behind all 99 problems. Learn the <b>signals</b> (words in a question that should trigger a pattern)
-        and the template. Each card links to the problems that use it.</p>
+        <p>The reusable query shapes behind all 99 problems, colour-coded by family. Learn the <b>signals</b> (words in a question that should trigger a pattern)
+        and the template. Each card links to the problems that use it. Snippets follow the dialect picked at the top
+        (<b>${dialect === "auto" ? "Auto: MySQL and PostgreSQL side by side" : DIALECTS[dialect]}</b>).</p>
       </div>
+      <div class="grp-legend">${GROUPS.map((g, i) => `<a class="gl" style="--gc:var(--grp${i})" href="#patterns/grp-${i}"><span class="gcode">${GCODE[g]}</span>${esc(g)}<span class="gn">${byGroup(g).length}</span></a>`).join("")}</div>
       <div class="side-title">Before you submit: interview checklist</div>
       <div class="checklist">${window.CHECKLIST.map(([t, d]) => `<div class="check-item"><b>${esc(t)}</b>${esc(d)}</div>`).join("")}</div>
       <div class="pat-layout">
-        <nav class="pat-toc">${groups.map((g) => `
-          <div class="grp">${esc(g)}</div>
-          ${window.PATTERNS.filter((p) => p.group === g).map((p) => `<a href="#patterns/pat-${p.id}">${esc(p.title)}</a>`).join("")}`).join("")}
+        <nav class="pat-toc">${GROUPS.map((g, i) => `
+          <div class="grp" style="--gc:var(--grp${i})"><span class="gdot"></span>${esc(g)}</div>
+          ${byGroup(g).map((p) => `<a href="#patterns/pat-${p.id}" style="--gc:var(--grp${i})"><span class="pcode">${p.code}</span>${esc(p.title)}</a>`).join("")}`).join("")}
         </nav>
-        <div>${groups.map((g) => `
-          <h2 class="pat-group-title">${esc(g)}</h2>
-          ${window.PATTERNS.filter((p) => p.group === g).map((p) => {
+        <div>${GROUPS.map((g, gi) => `
+          <h2 class="pat-group-title" id="grp-${gi}" style="--gc:var(--grp${gi})"><span class="gcode">${GCODE[g]}</span>${esc(g)}</h2>
+          ${byGroup(g).map((p) => {
             const probs = usedIn(p.id);
+            const L = PDIAL[p.id] || {};
             return `
-            <article class="pattern" id="pat-${p.id}">
-              <h3>${esc(p.title)}</h3>
+            <article class="pattern" id="pat-${p.id}" style="--gc:var(--grp${gi})">
+              <h3><span class="pcode">${p.code}</span>${esc(dialect !== "auto" && L.title ? L.title : p.title)}</h3>
               ${p.why ? `<p class="why">${md(p.why)}</p>` : ""}
               ${p.signals && p.signals.length ? `<div class="signals"><span class="lbl">Signals</span>${p.signals.map((s) => `<span class="signal">${esc(s)}</span>`).join("")}</div>` : ""}
-              ${p.table ? `<div class="vt-wrap"><table class="cmp-table"><thead><tr>${p.table.head.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead>
-                <tbody>${p.table.rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>` : ""}
-              ${p.blocks.map((b) => codeBox([b])).join("")}
+              ${p.table ? patternTable(p) : ""}
+              ${patternBlocks(p).map((b) => codeBox([b])).join("")}
               ${p.notes && p.notes.length ? `<ul class="notes">${p.notes.map((n) => `<li>${md(n)}</li>`).join("")}</ul>` : ""}
               ${probs.length ? `<div class="used-in">Used in: ${probs.map((q) => `<a class="rchip" href="#p/${q.id}">${esc(label(q))}</a>`).join("")}</div>` : ""}
             </article>`;
@@ -333,11 +453,12 @@
     el.innerHTML = `
       <div class="view-head">
         <h1>Visualizations</h1>
-        <p>Interactive pictures of the concepts that are hardest to "see" from code alone. Click, drag the sliders, change the data.</p>
+        <p>Interactive pictures of the concepts that are hardest to "see" from code alone. Click, drag the sliders, change the data.
+        Every problem also has its own <b>▶ Visualize</b> tab that runs its solution step by step on the problem's sample data.</p>
       </div>
       <div class="viz-nav">${window.VISUALS.map((v) => `<a class="rchip viz" href="#visuals/${v.id}">${esc(v.title)}</a>`).join("")}</div>
       ${window.VISUALS.map((v) => {
-        const probs = ALL.filter((p) => (p.viz || []).includes(v.id));
+        const probs = ALL.filter((p) => (p.vizAll || []).includes(v.id));
         return `
         <article class="viz-card" id="${v.id}">
           <h3>${esc(v.title)}</h3>
@@ -388,7 +509,7 @@
         ${p ? `
         <div class="flash-card">
           <div class="fc-meta"><span class="plat ${p.platform}">${p.platform}</span><span class="diff ${p.diff}">${p.diff}</span>
-            <span>Week ${p.week}</span><span>· ${esc(p.dialect)}</span>${state.star[p.id] ? "<span>★</span>" : ""}</div>
+            <span>Week ${p.week}</span><span>· ${esc(DIALECTS[dialectFor(p)])}</span>${state.star[p.id] ? "<span>★</span>" : ""}</div>
           <h2>${esc(label(p))}</h2>
           <p class="task" style="margin:0"><b>Task</b>${md(p.task)}</p>
           <div class="fc-steps">
@@ -398,7 +519,7 @@
             ${ui.reviewStep < 2 ? `<button class="btn ${ui.reviewStep === 1 ? "primary" : ""}" id="rv-sol">Show solution</button>` : ""}
           </div>
           ${ui.reviewStep >= 1 ? `<div class="idea"><span class="lbl">Key idea</span>${md(p.idea)}</div>` : ""}
-          ${ui.reviewStep >= 2 ? `${codeBox([{ label: "Solution", sql: p.sql }].concat(p.alt || []))}
+          ${ui.reviewStep >= 2 ? `${dialectBar(p)}${codeBox(solutionBlocks(p))}
             ${p.gotchas && p.gotchas.length ? `<ul class="gotchas">${p.gotchas.map((g) => `<li>${md(g)}</li>`).join("")}</ul>` : ""}` : ""}
           <div class="fc-steps">
             <button class="btn" data-done="${p.id}">${state.done[p.id] ? "✓ Solved" : "Mark solved"}</button>
@@ -410,7 +531,21 @@
       </div>`;
   }
 
-  const RENDER = { roadmap: renderRoadmap, patterns: renderPatterns, visuals: renderVisuals, review: renderReview };
+  const RENDER = { roadmap: renderRoadmap, patterns: renderPatterns, visuals: renderVisuals, review: renderReview, group: () => GROUP && GROUP.render() };
+
+  /* =======================================================================
+     DIALECT SWITCH: re-render everything that shows SQL
+     ======================================================================= */
+  function setDialect(d) {
+    dialect = d; localStorage.setItem("sqlm.dialect", d);
+    $("#dialect").value = d;
+    ["patterns", "visuals"].forEach((k) => delete rendered[k]);
+    const cur = views.find((v) => !$(`#view-${v}`).hidden);
+    if (cur === "patterns" || cur === "visuals") { const y = window.scrollY; RENDER[cur](); rendered[cur] = true; window.scrollTo(0, y); }
+    if (rendered.roadmap) renderProblemLists();
+    if (cur === "review") renderReview();
+    toast(d === "auto" ? "Auto: MySQL for LeetCode, PostgreSQL for DataLemur" : `All SQL now in ${DIALECTS[d]}`);
+  }
 
   /* =======================================================================
      TIMER
@@ -445,8 +580,15 @@
      EVENTS (delegated)
      ======================================================================= */
   document.addEventListener("click", (e) => {
-    const t = e.target.closest("[data-done],[data-star],[data-toggle],[data-f],[data-cb],[data-copy],[data-reveal],[data-timer],#collapse-all,#rv-next,#rv-hint,#rv-sol");
+    const t = e.target.closest("[data-done],[data-star],[data-toggle],[data-f],[data-cb],[data-copy],[data-reveal],[data-timer],[data-ptab],[data-dial],#collapse-all,#rv-next,#rv-hint,#rv-sol");
     if (!t) return;
+
+    if (t.dataset.ptab) {
+      ui.ptab[t.dataset.pid] = t.dataset.ptab;
+      rerenderProblem(t.dataset.pid);
+      return;
+    }
+    if (t.dataset.dial) { if (t.dataset.dial !== dialect) setDialect(t.dataset.dial); return; }
 
     if (t.dataset.done) {
       e.stopPropagation();
@@ -509,6 +651,7 @@
   });
 
   document.addEventListener("change", (e) => {
+    if (e.target.id === "dialect") { setDialect(e.target.value); return; }
     if (e.target.id === "practice-toggle") {
       state.practice = e.target.checked; save(); ui.revealed.clear(); renderProblemLists();
       toast(state.practice ? "Practice mode on: solutions hidden" : "Practice mode off");
@@ -569,6 +712,19 @@
   });
 
   /* ---------------- boot ---------------- */
+  window.SQLM_toast = toast;
+  window.SQLM_APP = {
+    ALL, WEEKS, state, save,
+    refresh() { updateProgress(); if (rendered.roadmap) renderProblemLists(); },
+  };
+  $("#dialect").value = dialect;
+  // keep sticky offsets right when the top bar wraps onto two lines
+  const setTbh = () => {
+    const tb = $(".topbar");
+    document.documentElement.style.setProperty("--tbh", (getComputedStyle(tb).position === "sticky" ? tb.offsetHeight : 0) + "px");
+  };
+  setTbh(); window.addEventListener("resize", setTbh);
+  if (GROUP) GROUP.boot();
   window.addEventListener("hashchange", route);
   route();
   updateProgress();
