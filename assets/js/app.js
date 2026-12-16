@@ -282,6 +282,7 @@
           <div class="p-sub"><span class="plat ${p.platform}">${p.platform}</span>${tags}</div>
         </div>
         <span class="diff ${p.diff}">${p.diff}</span>
+        ${coachBtn(p)}
         <button class="star ${star ? "on" : ""}" data-star="${p.id}" title="Star for review" aria-label="Star for review">${star ? "★" : "☆"}</button>
         <span class="chev"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M6 3l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>
       </div>
@@ -289,6 +290,11 @@
     </div>`;
   }
 
+  const COACH_ICON = '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-4.2 3.6c-.5.4-1.3.1-1.3-.6V16A2.5 2.5 0 0 1 4 13.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8.5 8.5h7M8.5 11.5h4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+  function coachBtn(p) {
+    const n = window.SQLM_COACH ? window.SQLM_COACH.count(p.id) : 0;
+    return `<button class="coach-btn ${n ? "has" : ""}" data-coach="${p.id}" title="Talk it through with the coach (voice or text)" aria-label="Open coach chat for ${esc(p.title)}">${COACH_ICON}<span class="cc">${n || ""}</span></button>`;
+  }
   const patChip = (pt) => `<a class="rchip pchip" style="--gc:var(--grp${pt.gi})" href="#patterns/pat-${pt.id}"><b>${pt.code}</b>${esc(pt.title)}</a>`;
   function dialectBar(p) {
     const d = dialectFor(p);
@@ -314,6 +320,7 @@
     <div class="pdetail">
       <div class="pd-actions">
         <a class="btn primary" href="${p.url}" target="_blank" rel="noopener">${linkText}</a>
+        <button class="btn" data-coach="${p.id}" data-coach-inline="1">💬 Talk it through</button>
         <button class="btn" data-timer="${p.id}">⏱ 15-min timer</button>
         <button class="btn" data-done="${p.id}">${state.done[p.id] ? "✓ Solved" : "Mark solved"}</button>
         <span class="dialect">${esc(DIALECTS[dialectFor(p)])}</span>
@@ -581,7 +588,7 @@
      EVENTS (delegated)
      ======================================================================= */
   document.addEventListener("click", (e) => {
-    const t = e.target.closest("[data-done],[data-star],[data-toggle],[data-f],[data-cb],[data-copy],[data-reveal],[data-timer],[data-ptab],[data-dial],#collapse-all,#rv-next,#rv-hint,#rv-sol");
+    const t = e.target.closest("[data-coach],[data-done],[data-star],[data-toggle],[data-f],[data-cb],[data-copy],[data-reveal],[data-timer],[data-ptab],[data-dial],#collapse-all,#rv-next,#rv-hint,#rv-sol");
     if (!t) return;
 
     if (t.dataset.ptab) {
@@ -593,6 +600,12 @@
     }
     if (t.dataset.dial) { if (t.dataset.dial !== dialect) setDialect(t.dataset.dial); return; }
 
+    if (t.dataset.coach) {
+      e.stopPropagation();
+      if (window.SQLM_COACH) window.SQLM_COACH.open(BY_ID[t.dataset.coach]);
+      else toast("The coach couldn't load. Check your connection and reload.");
+      return;
+    }
     if (t.dataset.done) {
       e.stopPropagation();
       const id = t.dataset.done;
@@ -719,6 +732,14 @@
   window.SQLM_APP = {
     ALL, WEEKS, state, save,
     refresh() { updateProgress(); if (rendered.roadmap) renderProblemLists(); },
+    // used by the coach chat
+    BY_ID, toast, dialectFor,
+    isLocked: (p) => !!state.practice && !ui.revealed.has(p.id),
+    openTab(id, tab) {
+      ui.open.add(id); ui.ptab[id] = tab;
+      const el = document.getElementById("prob-" + id);
+      if (el) { rerenderProblem(id); scrollToEl(document.getElementById("prob-" + id)); }
+    },
   };
   $("#dialect").value = dialect;
   // keep sticky offsets right when the top bar wraps onto two lines

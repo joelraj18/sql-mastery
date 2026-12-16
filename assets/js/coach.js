@@ -1,0 +1,1010 @@
+/* =========================================================================
+   Coach: a chat room per problem to practise thinking out loud.
+   - Coach / Interviewer / Talk-track modes
+   - local LLM (coach-ai.js) when available, a rule-based offline coach
+     otherwise; both are grounded in real query checks (coach-check.js)
+   - voice input with local Whisper; replies can be read aloud
+   - rooms persist in IndexedDB until the browser's site data is cleared
+   ========================================================================= */
+(function () {
+  "use strict";
+  const AI = () => window.SQLM_AI;
+  const APP = () => window.SQLM_APP || {};
+  const DATA = window.COACH_DATA || {}, TALK = window.COACH_TALK || {}, RUBRIC = window.COACH_RUBRIC || [];
+  const SOL = window.SOLUTIONS || {}, SEEDS = window.SEEDS || {};
+  const PATS = Object.fromEntries((window.PATTERNS || []).map((p) => [p.id, p]));
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const hl = (s) => (window.SQLM_highlight ? window.SQLM_highlight(s) : esc(s));
+  const $ = (s, el = document) => el.querySelector(s);
+  const LS = {
+    get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* full or private */ } },
+    del(k) { try { localStorage.removeItem(k); } catch (e) { /* ignore */ } },
+  };
+  const ENGINE = () => window.SQLM_COACH_ENGINE || null; // test hook
+
+  /* =====================================================================
+     STORAGE: IndexedDB rooms (+ a small count index for the row badges)
+     ===================================================================== */
+  const DBN = "sqlm-coach", STORE = "rooms";
+  let dbP = null;
+  function idb() {
+    if (dbP) return dbP;
+    dbP = new Promise((res, rej) => {
+      if (!window.indexedDB) return rej(new Error("no indexedDB"));
+      const r = indexedDB.open(DBN, 1);
+      r.onupgradeneeded = () => { r.result.createObjectStore(STORE, { keyPath: "id" }); };
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+      r.onblocked = () => rej(new Error("blocked"));
+    });
+    dbP.catch(() => { dbP = null; });
+    return dbP;
+  }
+  const tx = (mode, fn) => idb().then((db) => new Promise((res, rej) => {
+    const t = db.transaction(STORE, mode), s = t.objectStore(STORE);
+    const r = fn(s);
+    t.oncomplete = () => res(r && "result" in r ? r.result : undefined);
+    t.onerror = () => rej(t.error);
+  }));
+  const newRoom = (id) => ({ id, msgs: [], mode: "coach", hint: 0, iv: 0, updated: Date.now() });
+  async function loadRoom(id) {
+    try { const r = await tx("readonly", (s) => s.get(id)); if (r) return r; }
+    catch (e) { const raw = LS.get("sqlm.coach.room." + id, null); if (raw) try { return JSON.parse(raw); } catch (x) { /* corrupt */ } }
+    return newRoom(id);
+  }
+  async function saveRoom(room) {
+    room.updated = Date.now();
+    const plain = JSON.parse(JSON.stringify(room));
+    try { await tx("readwrite", (s) => s.put(plain)); }
+    catch (e) { LS.set("sqlm.coach.room." + room.id, JSON.stringify(plain)); }
+    setCount(room.id, room.msgs.filter((m) => m.r === "user").length);
+  }
+  async function deleteRoom(id) {
+    try { await tx("readwrite", (s) => s.delete(id)); } catch (e) { /* ignore */ }
+    LS.del("sqlm.coach.room." + id);
+    setCount(id, 0);
+  }
+  async function allRooms() { try { return (await tx("readonly", (s) => s.getAll())) || []; } catch (e) { return []; } }
+  // synchronous badge counts so the problem list can render them instantly
+  const counts = (() => { try { return JSON.parse(LS.get("sqlm.coach.counts", "{}")) || {}; } catch (e) { return {}; } })();
+  function setCount(id, n) {
+    if (n) counts[id] = n; else delete counts[id];
+    LS.set("sqlm.coach.counts", JSON.stringify(counts));
+    document.querySelectorAll(`[data-coach="${CSS.escape(id)}"]`).forEach((b) => {
+      b.classList.toggle("has", !!n);
+      const c = b.querySelector(".cc"); if (c) c.textContent = n ? String(n) : "";
+    });
+  }
+
+  /* =====================================================================
+     PROBLEM CONTEXT
+     ===================================================================== */
+  function practiceLocked(p) { const a = APP(); return a.isLocked ? a.isLocked(p) : false; }
+  function dialectOf(p) { const a = APP(); return a.dialectFor ? a.dialectFor(p) : "postgres"; }
+  function refSQL(p, d) { const s = SOL[p.id] && SOL[p.id][d || "postgres"]; return s && s[0] ? s[0].sql : p.sql; }
+  function refsPG(p) { return ((SOL[p.id] && SOL[p.id].postgres) || []).map((x) => x.sql); }
+  function schemaText(p, rows) {
+    const seed = SEEDS[p.id];
+    if (!seed) return "(the exercise creates its own tables)";
+    return seed.tables.map((t) => {
+      const head = `${t.name}(${t.cols.map((c) => `${c[0]} ${c[1]}`).join(", ")})`;
+      const sample = t.rows.slice(0, rows || 3).map((r) => "  (" + r.map((v) => (v === null ? "NULL" : String(v))).join(", ") + ")").join("\n");
+      return head + (sample ? "\n" + sample : "");
+    }).join("\n");
+  }
+  const patTitles = (p) => (p.patterns || []).map((id) => PATS[id] && PATS[id].title).filter(Boolean);
+
+  /* =====================================================================
+     PROMPTS (local LLM)
+     ===================================================================== */
+  const MODE_RULES = {
+    coach: "MODE = COACH. Critique the learner's THINKING: say what is right, then the flaws or missing cases, most important first. Prefer guiding questions over answers. End with one concrete next step or question.",
+    interviewer: "MODE = INTERVIEWER. You are a friendly but rigorous interviewer at a top tech company. Stay in character. Ask ONE question at a time and wait. Start by stating the problem briefly and inviting clarifying questions. Answer clarifying questions using the TABLES and INTERVIEW NOTES. Push back on vague answers, probe edge cases, then ask a follow-up. When the learner says they are done or asks for feedback, score each rubric item 1-5 with one line of evidence each, then the top 2 things to improve.",
+    talk: "MODE = TALK TRACK. Teach HOW TO SAY IT out loud while solving. Give short first-person lines the learner can actually say, following: restate → clarify → plan (name the pattern and the grain) → build step by step → test edge cases → wrap up (complexity, indexes). When the learner gives an explanation, rewrite it into a clearer spoken version and list what was missing.",
+  };
+  function systemPrompt(p, room) {
+    const D = DATA[p.id] || {}, locked = practiceLocked(p);
+    const L = [];
+    L.push(`You are an expert SQL interview coach inside a study app. The learner is practising "${p.title}" (${p.platform}, ${p.diff}). They may be speaking (voice transcript), so ignore filler words and small transcription errors.`);
+    L.push(`TASK: ${p.task}`);
+    L.push(`TABLES (with a few sample rows):\n${schemaText(p, 3)}`);
+    if (patTitles(p).length) L.push(`PATTERN(S): ${patTitles(p).join("; ")}`);
+    L.push(`KEY IDEA (do not state it outright unless the learner asks for a hint): ${p.idea}`);
+    if (p.gotchas && p.gotchas.length) L.push(`TRAPS: ${p.gotchas.join(" ")}`);
+    L.push(`INTERVIEW NOTES. Clarifying questions: ${(D.c || []).join(" | ")}. Edge cases: ${(D.e || []).join(" | ")}. Common flaws: ${(D.f || []).join(" | ")}. Follow-ups: ${(D.u || []).join(" | ")}.`);
+    if (!locked) L.push(`REFERENCE SOLUTION (SECRET: never show it, quote it or write equivalent full SQL unless the learner explicitly asks to see the solution; use it only to judge their approach):\n${refSQL(p, "postgres")}`);
+    else L.push("The learner is in Practice mode: you do not have the reference solution. Never write the full solution; give hints only.");
+    L.push(`RUBRIC: ${RUBRIC.map((r) => r[0]).join(", ")}.`);
+    L.push(MODE_RULES[room.mode] || MODE_RULES.coach);
+    L.push("RULES: Be concise (under 170 words unless asked for more), use short bullets, plain words. Use only the table and column names listed. Claims about whether the learner's SQL is correct must come ONLY from a FACTS block (an automatic run of their query); if there are no FACTS, say you haven't run it and suggest pressing 'Check my query'. If FACTS say it is correct, say so plainly. Never invent results. Format SQL in ```sql blocks.");
+    return L.join("\n\n");
+  }
+  const INTENT_NOTE = {
+    hint1: "The learner asked for a SMALL hint: name the kind of problem/pattern and ask one guiding question. No SQL.",
+    hint2: "The learner asked for a BIGGER hint: explain the key idea in one or two sentences. No full SQL.",
+    hint3: "The learner asked for the STRUCTURE: outline the query as numbered steps (CTE names, clauses), no full SQL.",
+    edges: "List the edge cases worth testing for this problem as bullets, and for each say what the correct output should do.",
+    approach: "Review the learner's approach.",
+    "iv-start": "Begin the mock interview now: briefly present the problem as an interviewer would, then ask if they have clarifying questions.",
+    "iv-score": "The learner is done. Give the rubric scores now (1-5 each, one line of evidence each) and the top 2 improvements.",
+    "iv-follow": "Ask one realistic follow-up question an interviewer would ask next for this problem.",
+    script: "Write a 6-step spoken script (first person) for solving this problem in an interview, without revealing full SQL.",
+    rewrite: "Rewrite the learner's latest explanation as a clear, confident spoken version, then list what was missing.",
+    opening: "Give 3 strong opening lines for the first 30 seconds of this problem.",
+    stuck: "Give phrases to say when stuck on this problem that keep the interviewer engaged, plus the next concrete thing to try.",
+    score: "Score the learner's explanation so far against the rubric (1-5 each, one line of evidence each).",
+  };
+  const est = (s) => Math.ceil(String(s).length / 3.3);
+  // fit the conversation into the model's 4k window: newest turns first
+  function buildMessages(p, room, intent) {
+    let sys = systemPrompt(p, room);
+    if (intent && INTENT_NOTE[intent]) sys += `\n\nCURRENT REQUEST: ${INTENT_NOTE[intent]}`;
+    const budget = 3300 - est(sys) - 700; // leave room for the reply
+    const turns = [];
+    let used = 0, dropped = false;
+    const msgs = room.msgs.filter((m) => m.r === "user" || m.r === "assistant" || m.r === "check");
+    let lastFactsKept = false;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      let role = m.r === "assistant" ? "assistant" : "user", content = m.t;
+      if (m.r === "check") { if (lastFactsKept) continue; lastFactsKept = true; content = `FACTS (automatic run of the learner's query on PostgreSQL):\n${m.facts}\nThe query was:\n${m.sql}`; }
+      const c = est(content);
+      if (used + c > budget) { dropped = true; if (m.r !== "check") break; else continue; }
+      used += c; turns.unshift({ role, content });
+    }
+    // merge consecutive same-role turns; must start with a user turn
+    const out = [];
+    turns.forEach((t) => { const last = out[out.length - 1]; if (last && last.role === t.role) last.content += "\n\n" + t.content; else out.push({ ...t }); });
+    while (out.length && out[0].role !== "user") out.shift();
+    if (dropped) sys += "\n\n(Earlier parts of this conversation were trimmed.)";
+    if (!out.length || out[out.length - 1].role !== "user") out.push({ role: "user", content: intent === "iv-start" ? "Let's start the interview." : "Continue." });
+    return [{ role: "system", content: sys }, ...out];
+  }
+
+  /* =====================================================================
+     OFFLINE COACH (no model): rule-based, grounded in data + checks
+     ===================================================================== */
+  const CONCEPTS = [
+    { k: "left", sql: /\bLEFT\s+(OUTER\s+)?JOIN\b/i, say: /left (outer )?join|keep (all|every|them)|even (if|when|without)|including (those|the ones)|outer join/i, q: "Which rows must survive even when there's no match on the other side?" },
+    { k: "anti", sql: /\bNOT\s+EXISTS\b|\bNOT\s+IN\b|IS\s+NULL\b[\s\S]*LEFT|LEFT[\s\S]*IS\s+NULL\b/i, say: /not exists|anti.?join|not in|never|without (any|a )|is null/i, q: "How will you find the rows that have NO match?" },
+    { k: "self", sql: null, say: /self.?join|join(ing)? (the table )?(to|with) itself|two copies|alias(es)? (of|for) the same/i, q: "Do you need to compare rows of the same table with each other (two copies of the table)?" },
+    { k: "group", sql: /\bGROUP\s+BY\b/i, say: /group|per |each |for every|aggregat/i, q: "What is the grain of the output: one row per what?" },
+    { k: "having", sql: /\bHAVING\b/i, say: /having|filter (the )?groups|after (counting|grouping|aggregat)/i, q: "Is your filter on individual rows, or on groups after counting?" },
+    { k: "distinct", sql: /\bDISTINCT\b/i, say: /distinct|unique|dedup|duplicate/i, q: "Can the same thing appear more than once? What happens to duplicates?" },
+    { k: "rank", sql: /\b(ROW_NUMBER|DENSE_RANK|RANK)\s*\(/i, say: /rank|row.?number|dense|top \w+|nth|first|highest|second/i, q: "How will you pick the top / Nth row per group, and what happens with ties?" },
+    { k: "lag", sql: /\b(LAG|LEAD)\s*\(/i, say: /\blag\b|\blead\b|previous|next row|prior|day before|consecutive/i, q: "Do you need to compare each row with the previous or next one?" },
+    { k: "frame", sql: /\bROWS\s+BETWEEN\b|\bRANGE\s+BETWEEN\b/i, say: /rolling|moving|running|window frame|preceding/i, q: "Is this a running/rolling calculation over a window of rows?" },
+    { k: "running", sql: /SUM\s*\([^)]*\)\s*OVER/i, say: /running (total|sum)|cumulative|sum over/i, q: "Do you need a running total?" },
+    { k: "cte", sql: /^\s*WITH\b/i, say: /\bcte\b|with clause|step by step|in steps|first i('ll| will)|then i('ll| will)/i, q: "Can you break this into named steps (CTEs) and check each one?" },
+    { k: "union", sql: /\bUNION\b/i, say: /union|stack|combine (the )?two|append/i, q: "Are there two separate sets or cases you could build separately and stack?" },
+    { k: "case", sql: /\bCASE\s+WHEN\b/i, say: /case when|condition(al)?|if (it|the)|flag|bucket|categor/i, q: "Do some rows need different treatment (conditional logic / CASE)?" },
+    { k: "null", sql: /\bIS\s+(NOT\s+)?NULL\b|\bCOALESCE\b|\bIFNULL\b|\bNULLIF\b/i, say: /null|missing|coalesce|empty value/i, q: "Where can NULLs appear, and what does your logic do with them?" },
+    { k: "date", sql: /\bINTERVAL\b|DATE_TRUNC|EXTRACT\s*\(|::date|DATE_PART|TO_CHAR/i, say: /date|day|month|year|week|interval|truncat/i, q: "How exactly will you compare or truncate the dates?" },
+    { k: "ratio", sql: /\*\s*1\.0|100\.0|::\s*(numeric|decimal)|ROUND\s*\(/i, say: /rate|ratio|percent|fraction|share|round|divid/i, q: "How will you turn counts into a rate, and avoid integer division?" },
+    { k: "rec", sql: /\bRECURSIVE\b/i, say: /recursi|hierarch|level by level|tree/i, q: "Is there a hierarchy to walk level by level?" },
+  ];
+  function selfJoin(sql) {
+    const names = [...sql.matchAll(/\b(?:FROM|JOIN)\s+([A-Za-z_]\w*)/gi)].map((m) => m[1].toLowerCase());
+    return names.some((n, i) => names.indexOf(n) !== i);
+  }
+  function refConcepts(p) {
+    const sqls = refsPG(p).slice(0, 1);
+    if (!sqls.length && p.sql) sqls.push(p.sql);
+    const s = sqls.join("\n");
+    return CONCEPTS.filter((c) => (c.k === "self" ? selfJoin(s) : c.sql && c.sql.test(s)));
+  }
+  const words = (s) => new Set(String(s).toLowerCase().match(/[a-z_]{4,}/g) || []);
+  const overlap = (a, b) => { const A = words(a), B = words(b); let n = 0; B.forEach((w) => A.has(w) && n++); return n; };
+
+  function offlineApproach(p, text) {
+    const D = DATA[p.id] || {}, need = refConcepts(p);
+    const hit = need.filter((c) => c.say.test(text)), miss = need.filter((c) => !c.say.test(text));
+    const L = [];
+    if (text.trim().split(/\s+/).length < 12) L.push("Say a bit more: walk through it step by step (what you start from, how you join/filter/group, what each output row means).");
+    if (hit.length) L.push(`**On track:** you covered ${hit.length} of the ${need.length} building blocks this problem needs.`);
+    if (miss.length) { L.push("**Think about:**"); miss.slice(0, 3).forEach((c) => L.push("- " + c.q)); }
+    else if (need.length) L.push("**Your plan touches every building block the reference uses.** Now make it concrete: write the query and press **Check my query**.");
+    // the traps closest to what they said (we can't be sure they fell in, so phrase it as a check)
+    const flaws = (D.f || []).map((f) => [f, overlap(text, f)]).filter((x) => x[1] >= 1).sort((a, b) => b[1] - a[1]);
+    const shown = (flaws.length ? flaws.map((x) => x[0]) : (D.f || [])).slice(0, 2);
+    if (shown.length) { L.push("**Make sure you avoid these common traps:**"); shown.forEach((f) => L.push("- " + f)); }
+    const edgeWords = /null|tie|duplicate|empty|zero|no rows|missing|same/i;
+    if (!edgeWords.test(text) && D.e && D.e.length) L.push(`**Edge case to mention out loud:** ${D.e[0]}`);
+    if (!/one row per|grain|per (user|customer|day|product|department|employee)/i.test(text)) L.push("**Interview tip:** state the grain: \"the result has one row per ___\".");
+    return L.join("\n");
+  }
+  function offlineHint(p, room) {
+    room.hint = (room.hint || 0) + 1;
+    const lvl = room.hint;
+    const pats = patTitles(p);
+    if (lvl === 1) return `**Hint 1 (nudge):** this is a ${pats.length ? `**${pats.join("** / **")}**` : "classic"} problem. ${(refConcepts(p)[0] || {}).q || "What is the grain of the output?"}`;
+    if (lvl === 2) return `**Hint 2 (key idea):** ${p.idea}`;
+    if (lvl === 3) return `**Hint 3 (traps):**\n${(p.gotchas || []).map((g) => "- " + g).join("\n") || "- " + ((DATA[p.id] || {}).f || [])[0]}\n\nNext step: try writing it, then **Check my query**. If you're still stuck, press **Show solution**.`;
+    return "You've had all the hints. Press **Show solution** to see it, then close it and rewrite it from memory.";
+  }
+  function offlineEdges(p) {
+    const D = DATA[p.id] || {};
+    return `**Edge cases to test (and say out loud):**\n${(D.e || []).map((e) => "- " + e).join("\n")}\n\nThe checker also builds its own test data (duplicates, ties, NULLs, empty tables): press **Check my query** to run them.`;
+  }
+  function offlineTalk(p, kind) {
+    const D = DATA[p.id] || {}, pats = patTitles(p);
+    if (kind === "opening") return [
+      "**Opening lines (first 30 seconds):**",
+      `1. "Let me restate it: ${p.task.replace(/\.$/, "")}."`,
+      `2. "Before I write anything: ${(D.c || [])[0] || "can there be duplicates or NULLs?"}"`,
+      `3. "This looks like a ${pats[0] || "join + aggregation"} problem, so my plan is to build it in small steps and check each one."`,
+    ].join("\n");
+    if (kind === "stuck") return [
+      "**When you're stuck, keep talking:**",
+      `- "${TALK.stuck}"`,
+      "- \"Let me write the simplest query that returns the right rows, even if the columns aren't final.\"",
+      "- \"Let me look at the sample data and work out the answer by hand first.\"",
+      `- "Would it help to think of this as ${pats[0] ? "a " + pats[0] : "two smaller queries"}?"`,
+      `\n**Next concrete thing to try:** ${(refConcepts(p)[0] || {}).q || "write the FROM/JOIN part first and look at the rows."}`,
+    ].join("\n");
+    return [
+      "**Spoken script for this problem:**",
+      `1. **Restate:** "${TALK.open} We need ${p.task.charAt(0).toLowerCase() + p.task.slice(1)}"`,
+      `2. **Clarify:** "${TALK.clarify} ${(D.c || []).join(" And ")}"`,
+      `3. **Plan:** "This is a ${pats[0] || "join/aggregation"} pattern. ${practiceLocked(p) ? "I'll name the grain of each step as I go." : p.idea}"`,
+      `4. **Build:** "${TALK.build}" Say what each clause is for while you type it.`,
+      `5. **Test:** "${TALK.test} ${(D.e || []).slice(0, 2).join(" Also, ")}"`,
+      `6. **Wrap up:** "${TALK.wrap}" Be ready for: ${(D.u || [])[0] || "an alternative approach"}`,
+      "",
+      `**Handy phrases:** ${(TALK.phrases || []).join(" · ")}`,
+    ].join("\n");
+  }
+  function offlineScore(p, room) {
+    const mine = room.msgs.filter((m) => m.r === "user" && !m.intent).map((m) => m.t).join("\n");
+    const checks = room.msgs.filter((m) => m.r === "check");
+    const last = checks[checks.length - 1];
+    const sc = (v) => Math.max(1, Math.min(5, v));
+    const qs = (mine.match(/\?/g) || []).length;
+    const rows = [
+      ["Clarify", sc(1 + Math.min(qs, 2) + (/null|duplicate|tie|empty/i.test(mine) ? 2 : 0)), qs ? `${qs} question(s) asked` : "no clarifying questions yet"],
+      ["Plan", sc(1 + refConcepts(p).filter((c) => c.say.test(mine)).length + (/one row per|grain/i.test(mine) ? 1 : 0)), "building blocks named in your explanation"],
+      ["Correctness", last ? (last.check && last.check.ok ? 5 : last.check && last.check.base && last.check.base.ok ? 3 : 2) : 1, last ? (last.check && last.check.ok ? "passed sample + edge cases" : "check found problems") : "query not checked yet"],
+      ["Communication", sc(1 + Math.round(Math.min(mine.split(/\s+/).length, 240) / 60) + (/because|so that|which means/i.test(mine) ? 1 : 0)), "length and reasoning words (because, so that…)"],
+      ["Testing", sc(1 + (/edge|null|tie|duplicate|empty|zero/i.test(mine) ? 2 : 0) + (checks.length ? 2 : 0)), checks.length ? "ran the checker" : "no tests mentioned"],
+      ["Optimisation", sc(1 + (/index|complexity|performance|scan|large table|faster/i.test(mine) ? 3 : 0)), "mentions of indexes / performance"],
+    ];
+    const low = rows.slice().sort((a, b) => a[1] - b[1]).slice(0, 2);
+    return `**Self-check score (offline estimate):**\n${rows.map((r) => `- **${r[0]}:** ${"★".repeat(r[1])}${"☆".repeat(5 - r[1])} ${r[2]}`).join("\n")}\n\n**Work on next:** ${low.map((r) => RUBRIC.find((x) => x[0] === r[0])[1]).join(" ")}`;
+  }
+  function offlineInterview(p, room, text, intent) {
+    const D = DATA[p.id] || {};
+    if (intent === "iv-start" || !room.iv) {
+      room.iv = 1;
+      return `**Interviewer:** Here's the problem: ${p.task} The tables are ${SEEDS[p.id] ? SEEDS[p.id].tables.map((t) => "`" + t.name + "`").join(", ") : "described in the task"}. Take a moment. What questions do you have before you start?`;
+    }
+    if (intent === "iv-score") { room.iv = 0; return offlineScore(p, room); }
+    if (intent === "iv-follow") return `**Interviewer:** ${(D.u || ["How would you make this faster on a large table?"])[Math.floor(Math.random() * (D.u || [1]).length)]}`;
+    const step = room.iv;
+    if (step === 1) {
+      room.iv = 2;
+      const asked = (D.c || []).filter((c) => overlap(text, c) >= 1);
+      return `**Interviewer:** Good${asked.length ? ", that's worth asking" : ""}. To answer: ${(D.c || []).map((c) => c.replace(/\?$/, "")).map((c) => `*${c}?* ${answerFor(p, c)}`).join(" ")}\n\nNow walk me through your approach before you write any code.`;
+    }
+    if (step === 2) { room.iv = 3; return `${offlineApproach(p, text)}\n\n**Interviewer:** OK, go ahead and write it, here or in the **Try it** tab, then press **Check my query**.`; }
+    if (step === 3) { room.iv = 4; return `**Interviewer:** How would you test this? Name two edge cases and what your query does with them.`; }
+    if (step === 4) {
+      room.iv = 5;
+      const covered = (D.e || []).filter((e) => overlap(text, e) >= 1).length;
+      return `${covered ? "Good, you covered some of what I'd check." : "Here's what I'd want covered:"}\n${(D.e || []).map((e) => "- " + e).join("\n")}\n\n**Interviewer:** Follow-up: ${(D.u || ["How would you index this?"])[0]}`;
+    }
+    room.iv = 0;
+    return `Thanks, that's the end of the mock interview.\n\n${offlineScore(p, room)}`;
+  }
+  // a plain answer to a clarifying question, from the sample data
+  function answerFor(p, q) {
+    const seed = SEEDS[p.id];
+    if (/null/i.test(q) && seed) { const nc = seed.tables.flatMap((t) => t.cols.filter((c, i) => t.rows.some((r) => r[i] === null)).map((c) => `${t.name}.${c[0]}`)); return nc.length ? `Yes, e.g. ${nc.slice(0, 2).join(", ")} can be NULL.` : "Assume they can be, and handle it."; }
+    if (/duplicate|twice|several|more than once/i.test(q)) return "Assume yes, unless the task says the column is unique.";
+    if (/order|sort/i.test(q)) return /order/i.test(p.task) ? "Yes, as stated in the task." : "Any order is fine.";
+    if (/tie/i.test(q)) return "Good catch: assume ties can happen and handle them as the task says.";
+    return "Yes, that's the right assumption.";
+  }
+  function offlineReply(p, room, text, intent, check) {
+    if (room.mode === "interviewer" || /^iv-/.test(intent || "")) {
+      const r = offlineInterview(p, room, text, intent);
+      return check ? `${nextAfterCheck(p, check)}\n\n${r}` : r;
+    }
+    if (intent && /^hint/.test(intent)) return offlineHint(p, room);
+    if (intent === "edges") return offlineEdges(p);
+    if (intent === "score") return offlineScore(p, room);
+    if (room.mode === "talk" || ["script", "opening", "stuck", "rewrite"].includes(intent)) {
+      if (intent === "rewrite" || (room.mode === "talk" && text && !intent)) return `${offlineApproach(p, text)}\n\n${offlineTalk(p, "script")}`;
+      return offlineTalk(p, intent === "opening" ? "opening" : intent === "stuck" ? "stuck" : "script");
+    }
+    if (check) return nextAfterCheck(p, check);
+    if (/\bhint|stuck|help\b/i.test(text)) return offlineHint(p, room);
+    if (/edge|test case/i.test(text)) return offlineEdges(p);
+    return offlineApproach(p, text);
+  }
+  // the next debugging step after a check (the card above already shows the verdict)
+  function nextAfterCheck(p, c) {
+    const D = DATA[p.id] || {}, L = [];
+    if (c.timeout || c.error) {
+      L.push("**Next:** read the explanation in the check above, fix that one thing, and check again.");
+      L.push("In an interview, say what the error means and what you're changing: calm debugging scores points.");
+    } else if (!c.ran) {
+      L.push(c.note || "");
+    } else if (c.ok) {
+      L.push("**Nice.** Now say it out loud in three sentences: the pattern, the grain of the result, and one edge case you handled.");
+      L.push(`Be ready for the follow-up: *${(D.u || [])[0] || "How would you make this faster on a big table?"}*`);
+    } else if (c.base && c.base.ok) {
+      const bad = (c.variants || []).filter((v) => !v.ok);
+      L.push(`**Next:** imagine the data where ${bad[0] ? bad[0].label : "the edge case happens"}. Walk your query through it clause by clause: where does it go wrong?`);
+      const q = refConcepts(p).find((x) => /NULL|ties|duplicates|NO match/.test(x.q));
+      if (q) L.push(q.q);
+    } else {
+      if (c.colsNote) L.push("**First** make the columns match exactly (names and order). That's the cheapest fix.");
+      if (c.base && c.base.missingN) L.push(`**Trace a missing row**, e.g. \`(${c.base.missing[0]})\`: which clause (JOIN, WHERE, HAVING) drops it?`);
+      if (c.base && c.base.extraN) L.push(`**For an extra/wrong row**, e.g. \`(${c.base.extra[0]})\`: which condition should have removed or changed it?`);
+      const q = refConcepts(p)[0];
+      if (q) L.push(`Then ask yourself: ${q.q}`);
+    }
+    return L.filter(Boolean).join("\n\n");
+  }
+
+  /* =====================================================================
+     SAFE MARKDOWN (subset)
+     ===================================================================== */
+  function mdToHTML(src) {
+    const blocks = [];
+    const keep = (code) => { blocks.push(code.replace(/\n+$/, "")); return `\u0000${blocks.length - 1}\u0000`; };
+    let s = String(src || "")
+      // fenced blocks need a newline after the opening fence (an unclosed one runs to the end while streaming)
+      .replace(/```[ \t]*(\w+)?[ \t]*\n([\s\S]*?)(?:\n?[ \t]*```|$)/g, (m, lang, code) => "\n" + keep(code) + "\n")
+      // one-line fences: ```sql SELECT … ```
+      .replace(/```(?:sql)?[ \t]+([^`\n]+?)[ \t]*```/gi, (m, code) => keep(code));
+    s = esc(s)
+      .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
+      .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<i>$2</i>");
+    const lines = s.split("\n"), out = [];
+    let list = null;
+    const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
+    for (const ln of lines) {
+      let m;
+      if ((m = /^\s*[-•*]\s+(.*)/.exec(ln))) { if (list !== "ul") { close(); out.push("<ul>"); list = "ul"; } out.push(`<li>${m[1]}</li>`); }
+      else if ((m = /^\s*\d+[.)]\s+(.*)/.exec(ln))) { if (list !== "ol") { close(); out.push("<ol>"); list = "ol"; } out.push(`<li>${m[1]}</li>`); }
+      else if ((m = /^#{1,4}\s+(.*)/.exec(ln))) { close(); out.push(`<p><b>${m[1]}</b></p>`); }
+      else if (!ln.trim()) close();
+      else { close(); out.push(`<p>${ln}</p>`); }
+    }
+    close();
+    return out.join("").replace(/<p>\u0000(\d+)\u0000<\/p>|\u0000(\d+)\u0000/g, (m, a, b) => {
+      const code = blocks[a != null ? a : b];
+      return `<div class="cm-code"><pre class="sql">${hl(code)}</pre><div class="cm-code-act"><button type="button" class="btn small ghost" data-cm="copy">Copy</button><button type="button" class="btn small ghost" data-cm="try">Put in Try it</button><button type="button" class="btn small ghost" data-cm="check">Check this</button></div></div>`;
+    });
+  }
+  const plain = (s) => String(s || "").replace(/```[\s\S]*?(```|$)/g, " (code on screen) ").replace(/[*`#_>]/g, "").replace(/\s+/g, " ").trim();
+  function extractSQL(t) {
+    const f = /```(?:sql)?\s*\n?([\s\S]*?)```/i.exec(t);
+    if (f) return f[1].trim();
+    const s = t.trim();
+    if (/^(SELECT|WITH|UPDATE|DELETE|INSERT|CREATE)\b/i.test(s) && /\b(FROM|SET|INTO|AS|TABLE|FUNCTION|SELECT)\b/i.test(s.slice(6))) return s;
+    const m = /\b(WITH\s+\w+\s+AS\s*\(|SELECT\b[\s\S]+?\bFROM\b)[\s\S]*$/i.exec(s);
+    return m && /;|\n/.test(m[0]) ? m[0].trim() : "";
+  }
+
+  /* =====================================================================
+     UI
+     ===================================================================== */
+  let root = null, cur = null, room = null, busy = false, rec = null, recTimer = null, speakOn = LS.get("sqlm.coach.speak", "0") === "1", autoSend = LS.get("sqlm.coach.autosend", "0") === "1";
+  let offlineChosen = false, askedDownload = false;
+
+  const ICON = {
+    mic: '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+    send: '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 12l16-8-6 16-2.5-6.5z" fill="currentColor"/></svg>',
+    stop: '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>',
+  };
+  const MODES = [["coach", "Coach"], ["interviewer", "Interviewer"], ["talk", "Talk track"]];
+  const CHIPS = {
+    coach: [["approach", "Here's my approach…"], ["check", "Check my query"], ["hint", "Give me a hint"], ["edges", "Edge cases to test"], ["solution", "Show solution"]],
+    interviewer: [["iv-start", "Start the interview"], ["check", "Check my query"], ["iv-follow", "Ask me a follow-up"], ["iv-score", "I'm done: score me"]],
+    talk: [["script", "Script for this problem"], ["rewrite", "Rewrite my explanation"], ["opening", "Opening lines"], ["stuck", "What to say when stuck"], ["score", "Score my explanation"]],
+  };
+  const CHIP_TEXT = {
+    hint: "Can I get a hint?", edges: "What edge cases should I test?", "iv-start": "Let's start the mock interview.", "iv-follow": "Ask me a follow-up question.",
+    "iv-score": "I'm done. How did I do?", script: "Give me a script for how to talk through this problem.", opening: "How should I open when I get this problem?",
+    stuck: "What should I say if I get stuck on this one?", score: "Score my explanation so far.", rewrite: "Rewrite my last explanation so it sounds clear and confident.",
+  };
+
+  function ensureRoot() {
+    if (root) return root;
+    root = document.createElement("div");
+    root.id = "coach"; root.className = "coach"; root.hidden = true;
+    root.setAttribute("role", "dialog"); root.setAttribute("aria-modal", "false"); root.setAttribute("aria-labelledby", "coach-title");
+    root.innerHTML = `
+      <div class="coach-head">
+        <div class="coach-titles"><div class="coach-kicker">Coach chat</div><h2 id="coach-title" class="coach-title"></h2></div>
+        <button type="button" class="coach-status" data-c="models" title="AI model and downloads"></button>
+        <button type="button" class="icon-btn" data-c="menu" aria-label="More options" aria-haspopup="true" aria-expanded="false">⋯</button>
+        <button type="button" class="icon-btn" data-c="close" aria-label="Close coach chat">✕</button>
+        <div class="coach-menu" role="menu" hidden>
+          <button type="button" role="menuitem" data-c="models">AI model & downloads</button>
+          <button type="button" role="menuitem" data-c="voice">Voice model & downloads</button>
+          <button type="button" role="menuitem" data-c="rooms">All chat rooms</button>
+          <button type="button" role="menuitem" data-c="export">Export this chat (.md)</button>
+          <button type="button" role="menuitem" data-c="clear" class="danger">Clear this chat</button>
+        </div>
+      </div>
+      <div class="coach-modes seg small" role="radiogroup" aria-label="Coach mode">${MODES.map(([k, t]) => `<button type="button" role="radio" data-mode="${k}">${t}</button>`).join("")}</div>
+      <div class="coach-log" aria-live="polite" aria-relevant="additions"></div>
+      <div class="coach-chips"></div>
+      <form class="coach-form" autocomplete="off">
+        <div class="coach-rec" hidden><span class="dot"></span><span class="rec-t">0:00</span><span class="rec-meter"><i></i></span><span class="rec-msg">Listening… click the mic or press Ctrl/⌘+M to stop · Esc cancels</span></div>
+        <div class="coach-row">
+          <label class="sr-only" for="coach-input">Message</label>
+          <textarea id="coach-input" rows="2" placeholder="Type or press the mic and talk through your approach…"></textarea>
+          <button type="button" class="coach-mic" data-c="mic" aria-label="Speak (Ctrl/⌘+M)" title="Speak (Ctrl/⌘+M), hold to talk">${ICON.mic}</button>
+          <button type="submit" class="coach-send btn primary" aria-label="Send">${ICON.send}</button>
+        </div>
+        <div class="coach-opts">
+          <label><input type="checkbox" data-c="autosend" ${autoSend ? "checked" : ""}> Send voice automatically</label>
+          <label><input type="checkbox" data-c="speak" ${speakOn ? "checked" : ""}> Read replies aloud</label>
+          <span class="coach-kbd">Enter sends · Shift+Enter new line</span>
+        </div>
+      </form>`;
+    document.body.appendChild(root);
+    wire();
+    return root;
+  }
+
+  async function open(p, opts = {}) {
+    ensureRoot();
+    if (rec) cancelRec();
+    cur = p;
+    room = await loadRoom(p.id);
+    if (opts.mode) room.mode = opts.mode;
+    $(".coach-title", root).textContent = `${p.week}.${p.idx} ${p.title}`;
+    root.hidden = false;
+    document.body.classList.add("coach-open");
+    renderModes(); renderChips(); renderLog(); updateStatus();
+    const ta = $("#coach-input", root);
+    if (!opts.noFocus) setTimeout(() => ta.focus(), 30);
+    if (!room.msgs.length) welcome();
+    prewarm();
+  }
+  function close() {
+    if (!root) return;
+    if (rec) cancelRec();
+    try { window.speechSynthesis && speechSynthesis.cancel(); } catch (e) { /* none */ }
+    root.hidden = true;
+    document.body.classList.remove("coach-open");
+    const b = cur && document.querySelector(`[data-coach="${CSS.escape(cur.id)}"]`);
+    if (b) b.focus();
+  }
+  function welcome() {
+    const ai = aiState();
+    const lines = [
+      `Hi! This is your room for **${cur.title}**. It stays in this browser until you clear its site data.`,
+      "- **Coach:** explain your approach (type or press the mic) and I'll point out flaws and missing cases.",
+      "- **Interviewer:** a mock interview: clarifying questions, pushback, follow-ups and a score.",
+      "- **Talk track:** how to say each step out loud.",
+      "",
+      "Write your query in **Try it** (or paste it here) and press **Check my query**: I run it on real PostgreSQL against the reference solution and generated edge cases.",
+      ai === "none" ? "\n_Your browser can't run the AI model (no WebGPU), so I'm the built-in offline coach. Voice still works._" : "",
+    ];
+    addMsg({ r: "assistant", t: lines.join("\n"), local: true }, false);
+  }
+  function renderModes() {
+    root.querySelectorAll("[data-mode]").forEach((b) => { const on = b.dataset.mode === room.mode; b.classList.toggle("on", on); b.setAttribute("aria-checked", String(on)); b.tabIndex = on ? 0 : -1; });
+  }
+  function renderChips() {
+    $(".coach-chips", root).innerHTML = (CHIPS[room.mode] || CHIPS.coach).map(([k, t]) => `<button type="button" class="cchip" data-chip="${k}">${t}</button>`).join("");
+  }
+  function msgHTML(m, i) {
+    if (m.r === "check") return `<div class="cm cm-check ${m.check && m.check.ok ? "ok" : "bad"}" data-i="${i}">${checkCardHTML(m)}</div>`;
+    const who = m.r === "user" ? "You" : m.offline ? "Offline coach" : m.r === "assistant" ? "Coach" : "";
+    return `<div class="cm cm-${m.r}${m.offline ? " off" : ""}" data-i="${i}"><div class="cm-who">${who}${m.via === "voice" ? ' <span class="cm-via" title="Spoken">🎙</span>' : ""}</div><div class="cm-body">${m.r === "user" ? mdToHTML(m.t) : mdToHTML(m.t)}</div></div>`;
+  }
+  function checkCardHTML(m) {
+    const c = m.check || {};
+    const bad = (c.variants || []).filter((v) => !v.ok);
+    const head = c.error ? `✗ Query error` : !c.ran ? "Not run" : c.ok ? `✓ Correct · ${c.variants.length}/${c.variants.length} edge cases` : c.base && c.base.ok ? `◐ Sample OK · ${c.variants.length - bad.length}/${c.variants.length} edge cases` : "✗ Wrong result on the sample data";
+    const rows = [];
+    if (c.error) rows.push(esc(c.error) + (c.errorHelp ? `<div class="muted">${esc(c.errorHelp)}</div>` : ""));
+    if (c.colsNote) rows.push(esc(c.colsNote));
+    if (c.base && c.base.missingN) rows.push(`Missing rows: ${c.base.missing.map((x) => `<code>(${esc(x)})</code>`).join(" ")}${c.base.missingN > c.base.missing.length ? " …" : ""}`);
+    if (c.base && c.base.extraN) rows.push(`Extra/wrong rows: ${c.base.extra.map((x) => `<code>(${esc(x)})</code>`).join(" ")}${c.base.extraN > c.base.extra.length ? " …" : ""}`);
+    if (c.variants && c.variants.length) rows.push(`<details><summary>Edge-case data (${c.variants.length - bad.length} of ${c.variants.length} match)</summary><ul class="cvar">${c.variants.map((v) => `<li class="${v.ok ? "ok" : "bad"}">${v.ok ? "✓" : "✗"} ${esc(v.label)}${v.ok ? "" : v.err ? " (error)" : ` (${v.mineRows} vs ${v.expRows} rows)`}</li>`).join("")}</ul>${c.confidence !== "high" ? '<div class="muted">Generated data may include cases the problem\'s constraints rule out.</div>' : ""}</details>`);
+    (c.lint || []).forEach((l) => rows.push(`⚠ ${mdToHTML(l.msg).replace(/^<p>|<\/p>$/g, "")}`));
+    if (c.shim && c.shim.length) rows.push(`<span class="muted">Ran on PostgreSQL after translating: ${esc(c.shim.join(", "))}.</span>`);
+    return `<div class="cm-who">Query check${c.ms ? ` <span class="muted">· ${c.ms} ms</span>` : ""}</div><div class="cc-head">${head}</div>${rows.map((r) => `<div class="cc-row">${r}</div>`).join("")}<details class="cc-sql"><summary>Query checked</summary><pre class="sql">${hl(m.sql || "")}</pre></details>`;
+  }
+  function renderLog() {
+    const log = $(".coach-log", root);
+    log.innerHTML = room.msgs.map(msgHTML).join("");
+    log.scrollTop = log.scrollHeight;
+  }
+  function addMsg(m, persist = true) {
+    m.at = m.at || Date.now();
+    room.msgs.push(m);
+    const log = $(".coach-log", root);
+    log.insertAdjacentHTML("beforeend", msgHTML(m, room.msgs.length - 1));
+    log.scrollTop = log.scrollHeight;
+    if (persist) { saveRoom(room); AI().persist(); }
+    return log.lastElementChild;
+  }
+  function updateMsgEl(el, m) {
+    const b = el.querySelector(".cm-body"); if (b) b.innerHTML = mdToHTML(m.t) || '<span class="typing"><i></i><i></i><i></i></span>';
+    const log = $(".coach-log", root);
+    if (log.scrollHeight - log.scrollTop - log.clientHeight < 160) log.scrollTop = log.scrollHeight;
+  }
+
+  /* ---------------- AI state ---------------- */
+  let gpuOK = null;
+  function aiState() {
+    if (ENGINE()) return "ready";
+    if (gpuOK === false) return "none";
+    const L = AI().llm;
+    if (L.loadedId) return "ready";
+    if (L.busy) return "loading";
+    return "off";
+  }
+  async function updateStatus(text) {
+    if (!root) return;
+    if (gpuOK === null && !ENGINE()) { const g = await AI().gpu(); gpuOK = g.ok; }
+    const st = aiState(), b = $(".coach-status", root), m = AI().llm.chosen();
+    b.className = "coach-status " + st;
+    b.innerHTML = text ? esc(text) : st === "ready" ? `<i></i>${esc(ENGINE() ? "Test model" : m.name)}` : st === "loading" ? `<i></i>Loading ${esc(m.name)}…` : st === "none" ? "<i></i>Offline coach" : offlineChosen ? "<i></i>Offline coach · set up AI" : "<i></i>Set up AI coach";
+  }
+  // load the model in the background if it's already downloaded
+  async function prewarm() {
+    if (ENGINE() || offlineChosen) return;
+    const g = await AI().gpu(); gpuOK = g.ok;
+    if (!g.ok) { updateStatus(); return; }
+    const m = AI().llm.chosen();
+    if (AI().llm.loadedId || AI().llm.busy) return updateStatus();
+    if (await AI().llm.isCached(m)) loadLLM(m).catch(() => {});
+    else updateStatus();
+  }
+  let loadPromise = null;
+  function loadLLM(m, onProgress) {
+    if (loadPromise) return loadPromise;
+    updateStatus();
+    loadPromise = AI().llm.load(m, (p) => { updateStatus(`${Math.round(p.progress * 100)}% ${m.name}`); onProgress && onProgress(p); })
+      .then((x) => { loadPromise = null; updateStatus(); return x; }, (e) => { loadPromise = null; updateStatus(); throw e; });
+    return loadPromise;
+  }
+
+  /* ---------------- sending ---------------- */
+  async function send(text, opts = {}) {
+    if (busy || !cur) return;
+    const intent = opts.intent || null;
+    text = (text || "").trim();
+    if (intent === "solution") return showSolution();
+    let sql = opts.sql || (text ? extractSQL(text) : "");
+    if (intent === "check" && !sql) {
+      sql = (LS.get("sqlm.try." + cur.id, "") || "").trim();
+      if (!sql) { addMsg({ r: "assistant", t: "There's no query to check yet. Write it in the **Try it** tab (or paste the SQL here), then press **Check my query** again.", local: true }, false); return; }
+    }
+    if (!text && !intent) return;
+    if (!intent || intent !== "check" || text) {
+      addMsg({ r: "user", t: text || CHIP_TEXT[intent] || "Check my query.", via: opts.via || "text", intent });
+    } else addMsg({ r: "user", t: "Check my query.", intent });
+    busy = true; setBusy(true);
+    try {
+      let check = null;
+      if (sql) {
+        const seed = SEEDS[cur.id];
+        const el = addMsg({ r: "assistant", t: "Running your query on PostgreSQL with the sample data and edge cases…", local: true }, false);
+        try {
+          check = await AI().check({ id: cur.id, sql, refs: refsPG(cur), seed, task: cur.task });
+        } catch (e) { check = { ran: false, error: "The checker couldn't start: " + e.message, lint: [], facts: "" }; }
+        el.remove(); room.msgs.pop();
+        addMsg({ r: "check", sql, check: slimCheck(check), facts: check.facts || "" });
+      }
+      await reply(text, intent, check);
+    } finally { busy = false; setBusy(false); }
+  }
+  const slimCheck = (c) => ({ ran: c.ran, ok: c.ok, error: c.error, errorHelp: c.errorHelp, timeout: c.timeout, colsNote: c.colsNote, base: c.base ? { ok: c.base.ok, mineRows: c.base.mineRows, expRows: c.base.expRows, missing: c.base.missing, missingN: c.base.missingN, extra: c.base.extra, extraN: c.base.extraN } : null, variants: c.variants, lint: c.lint, shim: c.shim, confidence: c.confidence, ms: c.ms, note: c.note });
+
+  async function reply(text, intent, check) {
+    // hints escalate one level per request
+    let aiIntent = intent;
+    if (intent === "hint") { room.hint = (room.hint || 0) + 1; aiIntent = "hint" + Math.min(room.hint, 3); }
+    if (!intent && room.mode === "coach" && text) aiIntent = "approach";
+    const st = aiState();
+    if (st !== "ready" && st !== "loading" && st !== "none" && !offlineChosen && !askedDownload) {
+      askedDownload = true;
+      const choice = await modelDialog({ fromSend: true });
+      if (choice === "loaded") return aiReply(aiIntent);
+    }
+    if (aiState() === "loading") {
+      const el = addMsg({ r: "assistant", t: "Loading the AI model…", local: true }, false);
+      try { await loadPromise; } catch (e) { /* falls back below */ }
+      el.remove(); room.msgs.pop();
+    }
+    if (aiState() === "ready") return aiReply(aiIntent);
+    // offline
+    if (intent === "hint") room.hint = Math.max(0, room.hint - 1); // offlineHint increments itself
+    const t = offlineReply(cur, room, text, intent, check);
+    addMsg({ r: "assistant", t, offline: true });
+    speak(t);
+  }
+  let streaming = false;
+  async function aiReply(intent) {
+    const msgs = buildMessages(cur, room, intent); // before the empty reply bubble exists
+    const m = { r: "assistant", t: "" };
+    const el = addMsg(m, false);
+    updateMsgEl(el, m);
+    streaming = true; setBusy(true);
+    const eng = ENGINE() || AI().llm;
+    let raf = 0;
+    try {
+      const final = await eng.chat(msgs, { onToken: (t) => { m.t = t; if (!raf) raf = requestAnimationFrame(() => { raf = 0; updateMsgEl(el, m); }); } });
+      m.t = final || m.t || "(no reply)";
+    } catch (e) {
+      m.t = (m.t ? m.t + "\n\n" : "") + `_The model stopped: ${e.message}. Switching to the offline coach for this reply._\n\n` + offlineReply(cur, room, lastUserText(), intent && intent.replace(/\d$/, ""), lastCheck());
+      m.offline = true;
+    } finally {
+      streaming = false;
+      cancelAnimationFrame(raf);
+      updateMsgEl(el, m);
+      saveRoom(room);
+      speak(m.t);
+    }
+  }
+  const lastUserText = () => { for (let i = room.msgs.length - 1; i >= 0; i--) if (room.msgs[i].r === "user") return room.msgs[i].t; return ""; };
+  const lastCheck = () => { for (let i = room.msgs.length - 1; i >= 0; i--) if (room.msgs[i].r === "check") return room.msgs[i].check; return null; };
+
+  async function showSolution() {
+    if (practiceLocked(cur) && !(await confirmDialog("Practice mode is on", "This shows the full solution. Try a hint first, or show it anyway?", "Show solution", "Give me a hint"))) return send("", { intent: "hint" });
+    const d = dialectOf(cur), sols = (SOL[cur.id] && SOL[cur.id][d]) || [{ label: "Solution", sql: cur.sql }];
+    addMsg({ r: "user", t: "Show me the solution.", intent: "solution" });
+    const t = `**Solution (${d === "mysql" ? "MySQL" : d === "sqlserver" ? "SQL Server" : "PostgreSQL"}):**\n\`\`\`sql\n${sols[0].sql}\n\`\`\`\n**Why it works:** ${cur.idea}\n\nNow close this, wait a minute, and rewrite it from memory while explaining each clause out loud.`;
+    addMsg({ r: "assistant", t, local: true, offline: false });
+  }
+
+  function setBusy(on) {
+    const s = $(".coach-send", root);
+    if (streaming) { s.innerHTML = ICON.stop; s.setAttribute("aria-label", "Stop generating"); s.classList.add("stop"); s.type = "button"; s.dataset.c = "stop"; }
+    else { s.innerHTML = ICON.send; s.setAttribute("aria-label", "Send"); s.classList.remove("stop"); s.type = "submit"; delete s.dataset.c; }
+    s.disabled = on && !streaming;
+    root.querySelectorAll(".cchip").forEach((b) => { b.disabled = on; });
+  }
+
+  /* ---------------- speech output ---------------- */
+  function speak(t) {
+    if (!speakOn || !window.speechSynthesis) return;
+    try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(plain(t).slice(0, 1500)); u.rate = 1.05; speechSynthesis.speak(u); } catch (e) { /* no voices */ }
+  }
+
+  /* ---------------- voice input ---------------- */
+  async function micToggle() {
+    if (rec) return stopRec();
+    if (!(window.MediaRecorder && navigator.mediaDevices)) return toast("This browser can't record audio.");
+    const A = AI().asr, m = A.chosen();
+    if (A.loadedId !== m.id) {
+      if (!(await A.isCached(m))) { const ok = await voiceDialog(); if (!ok) return; }
+      else {
+        micState("loading");
+        try { await A.load(m); } catch (e) { micState(""); return toast("Couldn't load the speech model: " + e.message); }
+      }
+    }
+    try {
+      rec = await AI().record({ onAuto: () => stopRec() });
+    } catch (e) {
+      micState("");
+      return toast(/denied|NotAllowed|Permission/i.test(e.name + e.message) ? "Microphone blocked. Allow it from the address bar's site settings." : "Couldn't start the microphone: " + e.message);
+    }
+    micState("rec");
+    const meter = $(".rec-meter i", root), t = $(".rec-t", root);
+    recTimer = setInterval(() => {
+      if (!rec) return;
+      meter.style.transform = `scaleX(${rec.level().toFixed(2)})`;
+      const s = Math.floor((Date.now() - rec.started) / 1000);
+      t.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+    }, 80);
+  }
+  async function stopRec() {
+    if (!rec) return;
+    const r = rec; rec = null; clearInterval(recTimer);
+    micState("busy");
+    try {
+      const audio = await r.stop();
+      const text = await AI().asr.transcribe(audio);
+      micState("");
+      if (!text.trim()) return toast("Didn't catch that. Try again a bit closer to the mic.");
+      const ta = $("#coach-input", root);
+      ta.value = (ta.value.trim() ? ta.value.trim() + " " : "") + text.trim();
+      ta.dataset.via = "voice";
+      if (autoSend) { const v = ta.value; ta.value = ""; send(v, { via: "voice" }); } else { ta.focus(); autosize(ta); }
+    } catch (e) { micState(""); toast("Transcription failed: " + e.message); }
+  }
+  function cancelRec() { if (!rec) return; rec.cancel(); rec = null; clearInterval(recTimer); micState(""); }
+  function micState(s) {
+    const b = $(".coach-mic", root), bar = $(".coach-rec", root);
+    b.classList.toggle("rec", s === "rec"); b.classList.toggle("busy", s === "busy" || s === "loading");
+    b.setAttribute("aria-pressed", String(s === "rec"));
+    bar.hidden = !s;
+    bar.classList.toggle("busy", s !== "rec");
+    $(".rec-msg", bar).textContent = s === "rec" ? "Listening… click the mic or press Ctrl/⌘+M to stop · Esc cancels" : s === "loading" ? "Loading the speech model…" : "Transcribing on your device…";
+    if (s !== "rec") { $(".rec-t", bar).textContent = ""; }
+  }
+
+  /* ---------------- dialogs (download pop-ups) ---------------- */
+  function dialog(html, { label }) {
+    const prev = document.activeElement;
+    const wrap = document.createElement("div");
+    wrap.className = "cdlg-wrap";
+    wrap.innerHTML = `<div class="cdlg" role="dialog" aria-modal="true" aria-label="${esc(label)}">${html}</div>`;
+    document.body.appendChild(wrap);
+    const d = wrap.firstElementChild;
+    const focusables = () => [...d.querySelectorAll("button:not([disabled]), input:not([disabled]), a[href]")];
+    d.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { e.stopPropagation(); d.dispatchEvent(new CustomEvent("cancel")); }
+      if (e.key === "Tab") {
+        const f = focusables(); if (!f.length) return;
+        if (e.shiftKey && document.activeElement === f[0]) { e.preventDefault(); f[f.length - 1].focus(); }
+        else if (!e.shiftKey && document.activeElement === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
+      }
+    });
+    setTimeout(() => { const f = d.querySelector("[data-primary]") || focusables()[0]; f && f.focus(); }, 20);
+    return { el: d, close() { wrap.remove(); if (prev && prev.focus) prev.focus(); } };
+  }
+  function confirmDialog(title, text, yes, no) {
+    return new Promise((res) => {
+      const D = dialog(`<h3>${esc(title)}</h3><p>${esc(text)}</p><div class="cdlg-act"><button type="button" class="btn primary" data-primary data-a="y">${esc(yes)}</button><button type="button" class="btn" data-a="n">${esc(no)}</button></div>`, { label: title });
+      D.el.addEventListener("click", (e) => { const a = e.target.closest("[data-a]"); if (a) { D.close(); res(a.dataset.a === "y"); } });
+      D.el.addEventListener("cancel", () => { D.close(); res(false); });
+    });
+  }
+  const fmtGB = (b) => (b / 1e9 >= 1 ? (b / 1e9).toFixed(1) + " GB" : Math.round(b / 1e6) + " MB");
+
+  async function modelDialog({ fromSend } = {}) {
+    const A = AI(), g = await A.gpu(), st = await A.storage();
+    const models = A.llm.MODELS, chosen = A.llm.chosen();
+    const cached = await Promise.all(models.map((m) => (g.ok ? A.llm.isCached(m) : false)));
+    const free = st.quota ? st.quota - st.usage : 0;
+    return new Promise((resolve) => {
+      const D = dialog(`
+        <h3>AI coach on your device</h3>
+        <p class="cdlg-sub">The model runs entirely in this browser on your GPU. It's downloaded once and kept in the browser's storage; nothing you say or type leaves your device.</p>
+        <div class="cdlg-gpu ${g.ok ? "ok" : "bad"}">${g.ok ? `✓ WebGPU ready${g.vendor ? ` · ${esc(g.vendor)} ${esc(g.arch)}` : ""}${g.f16 === false ? " · using f32 weights" : ""}` : "✗ " + esc(g.reason)}</div>
+        ${g.ok ? `<fieldset class="cdlg-models"><legend class="sr-only">Model</legend>${models.map((m, i) => `
+          <label class="cdlg-model"><input type="radio" name="cm" value="${m.id}" ${m.id === chosen.id ? "checked" : ""}>
+            <span class="cdm-main"><b>${esc(m.label)}</b> · ${esc(m.name)} <span class="cdm-size">${cached[i] ? "✓ downloaded" : m.gb.toFixed(1) + " GB"}</span><span class="cdm-note">${esc(m.note)} Needs ~${m.vram} GB GPU memory.</span></span>
+            ${cached[i] ? `<button type="button" class="btn small ghost" data-rm="${m.id}">Remove</button>` : ""}
+          </label>`).join("")}</fieldset>
+          <div class="cdlg-meta">${free ? `Free browser storage: about ${fmtGB(free)}.` : ""} ${st.persisted ? "Storage is marked persistent." : ""}</div>` : `<p>You can still use the <b>offline coach</b>: it checks your query on real PostgreSQL with generated edge cases, gives hints, runs mock interviews and talk-track scripts. Voice input works too.</p>`}
+        <div class="cdlg-prog" hidden><div class="bar"><i></i></div><div class="txt"></div></div>
+        <div class="cdlg-err" role="alert" hidden></div>
+        <div class="cdlg-act">
+          ${g.ok ? `<button type="button" class="btn primary" data-primary data-a="go"></button>` : ""}
+          <button type="button" class="btn" data-a="offline">${g.ok ? "Use offline coach for now" : "OK"}</button>
+        </div>`, { label: "AI coach setup" });
+      const d = D.el;
+      const sel = () => models.find((m) => m.id === (d.querySelector('input[name="cm"]:checked') || {}).value) || chosen;
+      const go = d.querySelector('[data-a="go"]');
+      const label = () => { if (!go) return; const m = sel(), i = models.indexOf(m); go.textContent = cached[i] ? `Start ${m.name}` : `Download & start (${m.gb.toFixed(1)} GB)`; };
+      label();
+      d.addEventListener("change", label);
+      let done = false;
+      const finish = (v) => { if (done) return; done = true; D.close(); resolve(v); };
+      d.addEventListener("cancel", () => { if (!d.classList.contains("loading")) finish("cancel"); });
+      d.addEventListener("click", async (e) => {
+        const rm = e.target.closest("[data-rm]");
+        if (rm) {
+          e.preventDefault();
+          const m = models.find((x) => x.id === rm.dataset.rm);
+          rm.disabled = true; rm.textContent = "Removing…";
+          try { await A.llm.remove(m); cached[models.indexOf(m)] = false; rm.closest(".cdlg-model").querySelector(".cdm-size").textContent = m.gb.toFixed(1) + " GB"; rm.remove(); label(); updateStatus(); }
+          catch (x) { rm.textContent = "Failed"; }
+          return;
+        }
+        const a = e.target.closest("[data-a]"); if (!a) return;
+        if (a.dataset.a === "offline") { offlineChosen = true; updateStatus(); return finish("offline"); }
+        if (a.dataset.a === "go") {
+          const m = sel(); A.llm.choose(m.id);
+          d.classList.add("loading"); go.disabled = true;
+          d.querySelectorAll("input").forEach((x) => { x.disabled = true; });
+          const pr = d.querySelector(".cdlg-prog"), bar = pr.querySelector("i"), txt = pr.querySelector(".txt"), err = d.querySelector(".cdlg-err");
+          pr.hidden = false; err.hidden = true;
+          await A.persist();
+          try {
+            if (A.llm.loadedId && !A.llm.loadedId.startsWith(m.id + "-")) await A.llm.unload();
+            await loadLLM(m, (p) => { bar.style.width = (p.progress * 100).toFixed(1) + "%"; txt.textContent = p.text.replace(/\[.*?\]\s*/, ""); });
+            offlineChosen = false;
+            finish("loaded");
+            toast(`${m.name} is ready`);
+          } catch (x) {
+            d.classList.remove("loading"); go.disabled = false;
+            d.querySelectorAll("input").forEach((y) => { y.disabled = false; });
+            err.hidden = false; err.textContent = x.message;
+          }
+        }
+      });
+      if (fromSend) d.querySelector(".cdlg-sub").insertAdjacentHTML("afterbegin", "<b>Want AI feedback on this?</b> ");
+    });
+  }
+  async function voiceDialog() {
+    const A = AI().asr, models = A.MODELS, chosen = A.chosen();
+    const cached = await Promise.all(models.map((m) => A.isCached(m)));
+    return new Promise((resolve) => {
+      const D = dialog(`
+        <h3>Talk instead of typing</h3>
+        <p class="cdlg-sub">Speech is turned into text by Whisper running in this browser. The model downloads once; your voice never leaves your device. You'll be asked for microphone access.</p>
+        <fieldset class="cdlg-models"><legend class="sr-only">Speech model</legend>${models.map((m, i) => `
+          <label class="cdlg-model"><input type="radio" name="vm" value="${m.id}" ${m.id === chosen.id ? "checked" : ""}>
+            <span class="cdm-main"><b>${esc(m.label)}</b> · ${esc(m.name)} <span class="cdm-size">${cached[i] ? "✓ downloaded" : m.mb + " MB"}</span><span class="cdm-note">${esc(m.note)}</span></span>
+            ${cached[i] ? `<button type="button" class="btn small ghost" data-rm="${m.id}">Remove</button>` : ""}
+          </label>`).join("")}</fieldset>
+        <div class="cdlg-prog" hidden><div class="bar"><i></i></div><div class="txt"></div></div>
+        <div class="cdlg-err" role="alert" hidden></div>
+        <div class="cdlg-act"><button type="button" class="btn primary" data-primary data-a="go"></button><button type="button" class="btn" data-a="cancel">Not now</button></div>`, { label: "Voice input setup" });
+      const d = D.el, go = d.querySelector('[data-a="go"]');
+      const sel = () => models.find((m) => m.id === (d.querySelector('input[name="vm"]:checked') || {}).value) || chosen;
+      const label = () => { const m = sel(), i = models.indexOf(m); go.textContent = cached[i] ? "Start talking" : `Download (${m.mb} MB) & start`; };
+      label(); d.addEventListener("change", label);
+      let done = false;
+      const finish = (v) => { if (done) return; done = true; D.close(); resolve(v); };
+      d.addEventListener("cancel", () => { if (!d.classList.contains("loading")) finish(false); });
+      d.addEventListener("click", async (e) => {
+        const rm = e.target.closest("[data-rm]");
+        if (rm) { e.preventDefault(); const m = models.find((x) => x.id === rm.dataset.rm); rm.disabled = true; try { await A.remove(m); cached[models.indexOf(m)] = false; rm.closest(".cdlg-model").querySelector(".cdm-size").textContent = m.mb + " MB"; rm.remove(); label(); } catch (x) { rm.textContent = "Failed"; } return; }
+        const a = e.target.closest("[data-a]"); if (!a) return;
+        if (a.dataset.a === "cancel") return finish(false);
+        const m = sel(); A.choose(m.id);
+        d.classList.add("loading"); go.disabled = true;
+        const pr = d.querySelector(".cdlg-prog"), bar = pr.querySelector("i"), txt = pr.querySelector(".txt"), err = d.querySelector(".cdlg-err");
+        pr.hidden = false; err.hidden = true; txt.textContent = "Starting…";
+        await AI().persist();
+        try {
+          await A.load(m, (p) => { bar.style.width = (p.progress * 100).toFixed(1) + "%"; txt.textContent = p.text; });
+          finish(true);
+        } catch (x) { d.classList.remove("loading"); go.disabled = false; err.hidden = false; err.textContent = "Download failed: " + x.message; }
+      });
+    });
+  }
+  async function roomsDialog() {
+    const rooms = (await allRooms()).filter((r) => r.msgs && r.msgs.some((m) => m.r === "user")).sort((a, b) => b.updated - a.updated);
+    const BY = (APP().BY_ID) || {};
+    const D = dialog(`<h3>Chat rooms</h3>
+      ${rooms.length ? `<ul class="cdlg-rooms">${rooms.map((r) => { const p = BY[r.id]; return p ? `<li><button type="button" class="linklike" data-open="${esc(r.id)}">${esc(p.week + "." + p.idx + " " + p.title)}</button> <span class="muted">${r.msgs.filter((m) => m.r === "user").length} messages · ${new Date(r.updated).toLocaleDateString()}</span></li>` : ""; }).join("")}</ul>` : "<p>No conversations yet.</p>"}
+      <p class="cdlg-sub">Rooms are stored in this browser (IndexedDB) and stay until you clear this site's data.</p>
+      <div class="cdlg-act"><button type="button" class="btn" data-primary data-a="x">Close</button></div>`, { label: "Chat rooms" });
+    D.el.addEventListener("cancel", () => D.close());
+    D.el.addEventListener("click", (e) => {
+      const o = e.target.closest("[data-open]");
+      if (o) { D.close(); const p = BY[o.dataset.open]; if (p) open(p); return; }
+      if (e.target.closest("[data-a]")) D.close();
+    });
+  }
+
+  /* ---------------- misc actions ---------------- */
+  function toast(m) { if (APP().toast) APP().toast(m); }
+  function exportRoom() {
+    const lines = [`# Coach chat: ${cur.title}`, `_${cur.platform} · ${cur.diff} · exported ${new Date().toLocaleString()}_`, ""];
+    room.msgs.forEach((m) => {
+      if (m.r === "check") lines.push(`**Query check:** ${m.check && m.check.ok ? "correct" : "issues found"}\n\n\`\`\`sql\n${m.sql}\n\`\`\`\n${(m.facts || "").split("\n").map((x) => "> " + x).join("\n")}`);
+      else lines.push(`**${m.r === "user" ? "You" : "Coach"}:** ${m.t}`);
+      lines.push("");
+    });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/markdown" }));
+    a.download = `coach-${cur.id}.md`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+  async function clearRoom() {
+    if (!(await confirmDialog("Clear this chat?", `Delete every message in the ${cur.title} room. This can't be undone.`, "Clear chat", "Keep it"))) return;
+    await deleteRoom(cur.id);
+    room = newRoom(cur.id);
+    renderModes(); renderChips(); renderLog(); welcome();
+  }
+  function putInTry(sql) {
+    LS.set("sqlm.try." + cur.id, sql);
+    const ta = document.querySelector(`.ptab-panel[data-panel="try"][data-pid="${CSS.escape(cur.id)}"] textarea`);
+    if (ta) { ta.value = sql; ta.dispatchEvent(new Event("input")); }
+    if (APP().openTab) APP().openTab(cur.id, "try");
+    toast("Copied into the Try it tab");
+  }
+  const autosize = (ta) => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 200) + "px"; };
+
+  function wire() {
+    const form = $(".coach-form", root), ta = $("#coach-input", root);
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (streaming) return;
+      const v = ta.value, via = ta.dataset.via || "text";
+      if (!v.trim()) return;
+      ta.value = ""; delete ta.dataset.via; autosize(ta);
+      send(v, { via });
+    });
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); }
+    });
+    ta.addEventListener("input", () => autosize(ta));
+    root.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === "m" || e.key === "M")) { e.preventDefault(); micToggle(); return; }
+      if (e.key === "Escape") {
+        if (rec) { cancelRec(); return; }
+        const menu = $(".coach-menu", root); if (!menu.hidden) { menu.hidden = true; return; }
+        close();
+      }
+      // arrow keys move between mode radios
+      const mb = e.target.closest && e.target.closest("[data-mode]");
+      if (mb && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
+        const all = [...root.querySelectorAll("[data-mode]")], i = all.indexOf(mb), j = (i + (e.key === "ArrowRight" ? 1 : -1) + all.length) % all.length;
+        e.preventDefault(); setMode(all[j].dataset.mode); all[j].focus();
+      }
+    });
+    // hold-to-talk: press and hold the mic for > 350 ms, release to stop
+    const mic = $(".coach-mic", root);
+    let holdT = 0, holding = null, suppressClick = false;
+    mic.addEventListener("pointerdown", (e) => {
+      if (rec || e.button) return;
+      try { mic.setPointerCapture(e.pointerId); } catch (x) { /* old browser */ }
+      holdT = setTimeout(() => { holdT = 0; holding = micToggle(); }, 350);
+    });
+    const release = async () => {
+      if (holdT) { clearTimeout(holdT); holdT = 0; return; }
+      if (!holding) return;
+      const h = holding; holding = null; suppressClick = true;
+      await h; setTimeout(() => stopRec(), 120); // keep the last syllable
+    };
+    mic.addEventListener("pointerup", release);
+    mic.addEventListener("pointercancel", release);
+    mic.addEventListener("click", () => { if (suppressClick) { suppressClick = false; return; } micToggle(); });
+
+    root.addEventListener("click", async (e) => {
+      const c = e.target.closest("[data-c]"), menu = $(".coach-menu", root);
+      if (!e.target.closest('[data-c="menu"]') && !e.target.closest(".coach-menu")) menu.hidden = true;
+      const mode = e.target.closest("[data-mode]");
+      if (mode) return setMode(mode.dataset.mode);
+      const chip = e.target.closest("[data-chip]");
+      if (chip) {
+        const k = chip.dataset.chip;
+        if (k === "approach") { ta.value = "My approach: "; ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); return; }
+        if (k === "rewrite" && !lastUserText()) { ta.value = "Here's how I'd explain it: "; ta.focus(); return; }
+        return send("", { intent: k });
+      }
+      const cm = e.target.closest("[data-cm]");
+      if (cm) {
+        const code = cm.closest(".cm-code").querySelector("pre").textContent;
+        if (cm.dataset.cm === "copy") navigator.clipboard.writeText(code).then(() => toast("Copied"), () => toast("Copy failed"));
+        if (cm.dataset.cm === "try") putInTry(code);
+        if (cm.dataset.cm === "check") send("Check this query:\n```sql\n" + code + "\n```", { sql: code });
+        return;
+      }
+      if (!c || c.matches("input")) return;
+      const k = c.dataset.c;
+      if (k === "close") return close();
+      if (k === "mic") return; // handled by its own pointer/click listeners
+      if (k === "menu") { menu.hidden = !menu.hidden; c.setAttribute("aria-expanded", String(!menu.hidden)); if (!menu.hidden) menu.querySelector("button").focus(); return; }
+      menu.hidden = true;
+      if (k === "models") { askedDownload = true; await modelDialog(); updateStatus(); return; }
+      if (k === "voice") { await voiceDialog(); return; }
+      if (k === "rooms") return roomsDialog();
+      if (k === "export") return exportRoom();
+      if (k === "clear") return clearRoom();
+      if (k === "stop") { (ENGINE() || AI().llm).stop(); return; }
+    });
+    root.addEventListener("change", (e) => {
+      const k = e.target.dataset.c;
+      if (k === "speak") { speakOn = e.target.checked; LS.set("sqlm.coach.speak", speakOn ? "1" : "0"); if (!speakOn) try { speechSynthesis.cancel(); } catch (x) { /* none */ } }
+      if (k === "autosend") { autoSend = e.target.checked; LS.set("sqlm.coach.autosend", autoSend ? "1" : "0"); }
+    });
+  }
+  function setMode(k) {
+    if (room.mode === k) return;
+    room.mode = k; room.iv = 0;
+    renderModes(); renderChips(); saveRoom(room);
+    const intro = { coach: "**Coach mode.** Tell me how you'd solve it, or press **Check my query**.", interviewer: "**Interviewer mode.** Press **Start the interview** when you're ready. Answer out loud with the mic for real practice.", talk: "**Talk track.** Ask for a script, or explain your approach and I'll rewrite it the way you'd say it in an interview." }[k];
+    addMsg({ r: "assistant", t: intro, local: true }, false);
+  }
+
+  /* =====================================================================
+     public API
+     ===================================================================== */
+  window.SQLM_COACH = {
+    open, close, count: (id) => counts[id] || 0,
+    // for tests
+    _: { extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, room: () => room },
+  };
+})();

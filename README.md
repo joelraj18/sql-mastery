@@ -52,6 +52,27 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
   recursive CTE step-through, NULL three-valued logic, conditional aggregation, rates & integer division per dialect,
   DELETE/UPDATE/trigger before → after, date maths per dialect, and string functions / LIKE / regex /
   STRING_AGG per dialect.
+- **Coach chat** (💬 on every problem): a chat room per problem for practising how you think and talk in an
+  interview. Type, or press the mic and just talk.
+  - **Coach** mode critiques your approach (flaws, missing cases, better patterns); **Interviewer** mode runs a
+    mock interview (clarifying questions, pushback, follow-ups, a rubric score); **Talk track** gives you the
+    words to say at each step and rewrites your explanation.
+  - **Check my query** runs your SQL (from *Try it* or pasted in the chat) on real PostgreSQL against the
+    reference solution on the sample data *and* on generated edge-case data (duplicates, ties, NULLs, empty
+    tables), plus lint for classic traps (`= NULL`, `NOT IN` + NULL, WHERE on a LEFT JOIN's right table,
+    integer division, `LIMIT 1` with ties…). MySQL/T-SQL-isms like backticks, `IFNULL`, `LIMIT a,b`, `TOP n`
+    are translated. The AI only judges correctness from these results, so it can't hallucinate a verdict.
+  - **Local AI**: a Qwen3 model runs in the browser with WebLLM (WebGPU; Chrome/Edge on a laptop or desktop).
+    Pick Balanced 4B (2.3 GB, default), Best 8B (4.6 GB), Fast 1.7B (1.0 GB) or Tiny 0.6B (0.3 GB); a pop-up
+    asks before downloading. **Voice** uses Whisper (base.en, 77 MB; tiny and small also offered) in a Web
+    Worker, with SQL-word clean-up (“co alesce” → `COALESCE`). Replies can be read aloud. Everything runs on
+    your device: nothing you say or type is sent anywhere.
+  - Without WebGPU you get the built-in **offline coach**: the same query checks, progressive hints, edge
+    cases, a scripted mock interview, talk-track scripts and a self-check score, all from per-problem
+    interview notes (`assets/js/coach-data.js`).
+  - Rooms are saved in IndexedDB and stay until you clear this site's data. ⋯ menu: all rooms, export a chat
+    as Markdown, clear a chat, manage/remove downloaded models. Keys: Enter sends, Shift+Enter new line,
+    Ctrl/⌘+M starts/stops the mic (or hold the mic button), Esc cancels a recording or closes the chat.
 - **Review**: flashcard drill over unsolved / starred / solved / per-week pools.
 - **Group**: everyone gets a unique public ID (e.g. `3FA9-C21B`), a private access code (`SQLM-XXXX-XXXX-XXXX`)
   and an optional name. Share your progress link; opening a friend's link adds them to your progress board
@@ -115,3 +136,6 @@ then visit http://localhost:8000.
 - Per-problem step-through visualizer: `assets/js/steps.js` (parses the solution into steps, runs each on PGlite,
   renders and animates it). Sandbox and the PGlite loader: `assets/js/lab.js`.
 - Group / IDs / sync: `assets/js/group.js`, settings in `assets/js/config.js`.
+- Coach chat: UI, rooms, prompts and the offline coach in `assets/js/coach.js`; models, voice and the
+  killable query-check worker in `assets/js/coach-ai.js` (+ `assets/js/workers/`); query checks, edge-case data
+  and lint in `assets/js/coach-check.js`; per-problem interview notes in `assets/js/coach-data.js`.
