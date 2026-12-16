@@ -12,7 +12,7 @@
    progress with a link or code instead of live sync.
    ========================================================================= */
 window.SQLM_CONFIG = {
-  supabaseUrl: "",       // e.g. "https://abcdefghijkl.supabase.co"
-  supabaseAnonKey: "",   // e.g. "sb_publishable_..." (or legacy "eyJhbGciOi...")
+  supabaseUrl: "https://pacvdtkdocgmhwlsbood.supabase.co",
+  supabaseAnonKey: "sb_publishable_OBzAIFbpQ7ZvMP4AfFgJ3w_0udKZpv3",   // publishable key: safe to be public
   defaultGroup: "",      // optional group name new visitors join automatically
 };
