@@ -37,7 +37,9 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
   and an optional name. Share your progress link; opening a friend's link adds them to your progress board
   (solved count and a per-week heat strip). Use your access code to sign in on another device.
   With live sync turned on (below), progress updates automatically and everyone who joins the same group name
-  sees each other.
+  sees each other, with a green dot for who is **online now** (and which problem they're on, unless they turn
+  that off), "last seen" times, a **Recent activity** feed and a count of people online on the Group tab.
+  The board refreshes itself every 20 seconds.
 
 Progress, stars and notes are stored in your browser's `localStorage`. Use *Export progress* in the
 footer to back them up or move them to another browser.
@@ -47,9 +49,10 @@ footer to back them up or move them to another browser.
 Share links work with no setup. For automatic sync across people and devices:
 
 1. Create a free project at [supabase.com](https://supabase.com).
-2. In its **SQL editor**, run [`supabase/schema.sql`](supabase/schema.sql). It creates one locked table and three
-   functions (`sqlm_save`, `sqlm_load`, `sqlm_group`). Visitors can only call those functions; a row can only be
-   changed with the access code that created it.
+2. In its **SQL editor**, run [`supabase/schema.sql`](supabase/schema.sql). It creates one locked table and four
+   functions (`sqlm_save`, `sqlm_load`, `sqlm_group`, `sqlm_ping`). Visitors can only call those functions; a row
+   can only be changed with the access code that created it. After pulling a newer version of this site, run the
+   file again: it upgrades in place and keeps your data.
 3. In **Project Settings → API Keys**, copy the project URL and the **publishable** key (`sb_publishable_…`;
    older projects show a legacy `anon` key starting `eyJ…`, which also works) into
    [`assets/js/config.js`](assets/js/config.js) (optionally set `defaultGroup`), commit and push.

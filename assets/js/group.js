@@ -94,7 +94,7 @@
     try { const bytes = b64u.dec(bits || ""); all.forEach((p, i) => { if (bytes[i >> 3] & (1 << (i & 7))) out.add(p.id); }); } catch (e) { /* bad bits */ }
     return out;
   }
-  const meMember = () => ({ id: prof.id, name: prof.name, bits: myBits(), t: Date.now(), me: true });
+  const meMember = () => { const ls = lastSolved(); return { id: prof.id, name: prof.name, bits: myBits(), t: Date.now(), me: true, seen: Date.now(), last: ls.id, lastAt: ls.at }; };
 
   /* share payload: base64url(JSON) */
   function payload() {
@@ -131,7 +131,14 @@
     if (!r.ok) { let m = txt; try { m = JSON.parse(txt).message || txt; } catch (e) { /* keep text */ } throw new Error(m); }
     return txt ? JSON.parse(txt) : null;
   }
-  const sync = { status: "", last: 0, cloudMembers: [], busy: false };
+  const sync = { status: "", last: 0, cloudMembers: [], busy: false, legacy: false, lastPing: 0, lastGroup: 0 };
+  // the database predates online status (schema.sql not re-run yet): fall back to the old calls
+  const isMissingFn = (e) => /could not find the function/i.test(e && e.message);
+  function lastSolved() {
+    let id = "", at = 0;
+    Object.entries(app().state.done).forEach(([k, v]) => { if (typeof v === "number" && v > at) { id = k; at = v; } });
+    return { id, at };
+  }
   async function cloudSave() {
     if (!cloudCfg()) return;
     // nothing worth storing yet (no name, nothing solved, no group of their own choosing): don't create a row,
@@ -139,7 +146,13 @@
     const autoGroup = !prof.group || prof.group.toLowerCase() === String(cfg.defaultGroup || "").toLowerCase();
     if (autoGroup && !prof.name && !Object.keys(app().state.done).length) { sync.status = "ok"; sync.last = Date.now(); paintSync(); return; }
     try {
-      await rpc("sqlm_save", { p_code: prof.code, p_name: prof.name, p_grp: prof.group, p_bits: myBits(), p_solved: Object.keys(app().state.done).length });
+      const args = { p_code: prof.code, p_name: prof.name, p_grp: prof.group, p_bits: myBits(), p_solved: Object.keys(app().state.done).length };
+      const ls = lastSolved();
+      if (sync.legacy) await rpc("sqlm_save", args);
+      else {
+        try { await rpc("sqlm_save", Object.assign({ p_last: ls.id, p_last_at: ls.at ? new Date(ls.at).toISOString() : null }, args)); }
+        catch (e) { if (!isMissingFn(e)) throw e; sync.legacy = true; await rpc("sqlm_save", args); }
+      }
       sync.status = "ok"; sync.last = Date.now();
     } catch (e) { sync.status = "Sync failed: " + e.message; }
     paintSync();
@@ -157,7 +170,64 @@
   async function cloudGroup() {
     if (!cloudCfg() || !prof.group) { sync.cloudMembers = []; return; }
     const rows = await rpc("sqlm_group", { p_grp: prof.group });
-    sync.cloudMembers = (rows || []).map((r) => ({ id: r.id, name: r.name || "", bits: r.bits || "", t: Date.parse(r.updated_at) || 0, cloud: true }));
+    sync.cloudMembers = (rows || []).map((r) => ({ id: r.id, name: r.name || "", bits: r.bits || "", t: Date.parse(r.updated_at) || 0, cloud: true,
+      seen: Date.parse(r.last_seen) || 0, page: r.page || "", last: r.last_done || "", lastAt: Date.parse(r.last_done_at) || 0 }));
+    sync.lastGroup = Date.now();
+  }
+
+  /* ---------------- online status ---------------- */
+  const ONLINE_MS = 150 * 1000;   // seen in the last 2.5 minutes = online (the site checks in every minute)
+  const PING_MS = 60 * 1000;
+  const isOnline = (m) => m.me || (m.seen && Date.now() - m.seen < ONLINE_MS);
+  // where you are, as a short route like "p/lc185" (never the #join/... payload)
+  function pageToken() {
+    const h = decodeURIComponent(location.hash.replace(/^#/, "")) || "roadmap";
+    if (/^join\b/.test(h)) return "group";
+    return h.replace(/[^A-Za-z0-9/_-]/g, "").slice(0, 80);
+  }
+  function describePage(tok) {
+    const [h, a] = String(tok || "").split("/");
+    if (h === "p") { const p = app().ALL.find((x) => x.id === a); return p ? `W${p.week} · ${p.title}` : ""; }
+    if (h === "patterns") { const pt = a && (window.PATTERNS || []).find((x) => "pat-" + x.id === a); return "Code to Remember" + (pt ? " · " + pt.title : ""); }
+    if (h === "visuals") { const v = a && (window.VISUALS || []).find((x) => x.id === a); return "Visualizations" + (v ? " · " + v.title : ""); }
+    return { roadmap: "Roadmap", review: "Review", group: "Group page" }[h] || "";
+  }
+  async function ping() {
+    if (!cloudCfg() || sync.legacy || document.hidden) return;
+    sync.lastPing = Date.now();
+    try { await rpc("sqlm_ping", { p_code: prof.code, p_page: prof.sharePage === false ? "" : pageToken() }); }
+    catch (e) { if (isMissingFn(e)) { sync.legacy = true; paintLive(); } }
+  }
+  const groupVisible = () => { const v = document.getElementById("view-group"); return !!v && !v.hidden; };
+  async function tick(force) {
+    if (!cloudCfg() || document.hidden) return;
+    const now = Date.now();
+    if (force || now - sync.lastPing >= PING_MS - 2000) ping();
+    // the board refreshes every 20 s while you look at it, every minute otherwise (for the tab badge)
+    const every = groupVisible() ? 20000 : PING_MS;
+    if (prof.group && (force || now - sync.lastGroup >= every - 2000)) {
+      try { await cloudGroup(); } catch (e) { return; }
+      paintLive();
+    }
+  }
+  function paintBadge() {
+    const tab = document.querySelector('.tabs a[data-tab="group"]'); if (!tab) return;
+    let b = tab.querySelector(".tab-badge");
+    if (!b) { b = document.createElement("span"); b.className = "tab-badge"; tab.appendChild(b); }
+    const n = cloudCfg() && prof.group ? sync.cloudMembers.filter((m) => m.id !== prof.id && isOnline(m)).length : 0;
+    b.textContent = n; b.hidden = !n;
+    b.title = n ? `${n} other ${n === 1 ? "person" : "people"} in ${prof.group} online now` : "";
+  }
+  // repaint only the live parts, so typing in the inputs isn't interrupted
+  function paintLive() {
+    paintBadge();
+    if (!groupVisible()) return;
+    const b = document.getElementById("grp-board"), f = document.getElementById("grp-feed");
+    if (!b) { render(); return; }
+    const members = boardMembers();
+    b.innerHTML = boardHTML(members);
+    if (f) f.innerHTML = feedHTML(members);
+    paintSync();
   }
   let saveTimer = null;
   function onProgress() {
@@ -208,11 +278,50 @@
     el.innerHTML = sync.status === "ok" ? `<span class="ok">● Synced ${ago(sync.last)}</span>` : sync.status ? `<span class="err">${esc(sync.status)}</span>` : `<span class="muted">● Connecting…</span>`;
   }
 
+  function statusHTML(m) {
+    if (m.me) return `<span class="muted">${fmtId(m.id)}</span>${cloudCfg() && !sync.legacy ? ` · <span class="st-on">● online</span>` : ""}`;
+    if (isOnline(m)) {
+      const where = describePage(m.page);
+      return `<span class="st-on" title="ID ${fmtId(m.id)}">● Online${where ? ` · <span class="where">${esc(where)}</span>` : ""}</span>`;
+    }
+    if (m.seen) return `<span class="muted">${fmtId(m.id)} · last seen ${ago(m.seen)}</span>`;
+    return `<span class="muted">${fmtId(m.id)}${m.t ? " · updated " + ago(m.t) : ""}</span>`;
+  }
+  function boardHTML(members) {
+    const total = app().ALL.length, W = app().WEEKS, cloud = !!cloudCfg();
+    const online = members.filter((m) => !m.me && isOnline(m)).length;
+    return `
+        <div class="board-head"><h3>Progress board</h3><span class="muted">${members.length} ${members.length === 1 ? "person" : "people"}</span>
+          ${online ? `<span class="online-pill" title="Seen in the last 2–3 minutes">● ${online} online now</span>` : ""}
+          ${cloud && prof.group ? `<button class="btn small ghost" data-g="refresh" title="Also refreshes by itself every 20 seconds">↻ Refresh</button>` : ""}</div>
+        ${sync.legacy ? `<p class="hint warn">Online status needs the updated database setup: run the latest <code>supabase/schema.sql</code> in the Supabase SQL editor again (your data is kept).</p>` : ""}
+        <div class="board-legend"><span class="muted">Weeks</span>${W.map((w) => `<span class="wk-h" title="Week ${w.n}: ${esc(w.title)}">${w.n}</span>`).join("")}</div>
+        ${members.map((m, i) => `
+          <div class="brow ${m.me ? "me" : ""}">
+            <span class="rank">${i + 1}</span><span class="av-wrap ${isOnline(m) && (cloud || !m.me) ? "on" : ""}">${avatar(m)}</span>
+            <div class="who"><b>${esc(m.name || "Anonymous")}${m.me ? " (you)" : ""}</b><span class="st">${statusHTML(m)}</span></div>
+            <div class="bwrap"><div class="bbar"><i style="width:${(100 * m.solved / total).toFixed(1)}%"></i></div><span class="bnum">${m.solved}/${total}</span></div>
+            <div class="wcells">${m.weeks.map((f, wi) => `<span class="wcell" style="--f:${f.toFixed(2)}" title="Week ${wi + 1}: ${Math.round(f * 100)}%"></span>`).join("")}</div>
+            ${m.me || m.cloud ? `<span></span>` : `<button class="icon-btn small" data-g="remove" data-id="${m.id}" title="Remove from my board" aria-label="Remove">✕</button>`}
+          </div>`).join("")}
+        ${members.length < 2 ? `<p class="hint">Only you so far. ${cloud && prof.group ? `Send friends the site link: they join <b>${esc(prof.group)}</b> automatically or by typing it in.` : "Send your progress link to a friend and ask for theirs."}</p>` : ""}`;
+  }
+  // most recent solve of each person (last 14 days)
+  function feedHTML(members) {
+    const byId = Object.fromEntries(app().ALL.map((p) => [p.id, p]));
+    const since = Date.now() - 14 * 86400 * 1000;
+    const rows = members.filter((m) => m.last && byId[m.last] && m.lastAt > since).sort((a, b) => b.lastAt - a.lastAt).slice(0, 8);
+    return `<h3>Recent activity</h3>
+      ${rows.length ? rows.map((m) => `<div class="feed-row">${avatar(m, 24)}
+        <span><b>${m.me ? "You" : esc(m.name || "Anonymous")}</b> solved <a href="#p/${m.last}">${esc(byId[m.last].title)}</a> <span class="muted">W${byId[m.last].week}</span></span>
+        <span class="muted">${ago(m.lastAt)}</span></div>`).join("")
+        : `<p class="hint">Nothing solved in the last two weeks yet. Each person's latest solve shows up here.</p>`}`;
+  }
+
   function render() {
     const el = document.getElementById("view-group"); if (!el) return;
     const total = app().ALL.length, cloud = !!cloudCfg();
     const members = boardMembers();
-    const W = app().WEEKS;
     el.innerHTML = `
       <div class="view-head">
         <h1>Study group</h1>
@@ -227,6 +336,7 @@
           </div>
           <label class="field"><span>Name (optional, shown to your group)</span>
             <input id="me-name" maxlength="40" placeholder="e.g. Joel" value="${esc(prof.name)}"></label>
+          ${cloud ? `<label class="share-toggle"><input type="checkbox" id="me-share-page" ${prof.sharePage === false ? "" : "checked"}> Show my group which problem I'm on</label>` : ""}
           <div class="field"><span>Private access code: use it to sign in on another device. Don't share it.</span>
             <div class="code-row"><code id="me-code" class="secret">${esc(prof.code)}</code>
               <button class="btn small" data-g="toggle-code">Show</button><button class="btn small" data-g="copy-code">Copy</button></div></div>
@@ -253,20 +363,8 @@
           </details>
         </section>
       </div>
-      <section class="card board">
-        <div class="board-head"><h3>Progress board</h3><span class="muted">${members.length} ${members.length === 1 ? "person" : "people"}</span>
-          ${cloud && prof.group ? `<button class="btn small ghost" data-g="refresh">↻ Refresh</button>` : ""}</div>
-        <div class="board-legend"><span class="muted">Weeks</span>${W.map((w) => `<span class="wk-h" title="Week ${w.n}: ${esc(w.title)}">${w.n}</span>`).join("")}</div>
-        ${members.map((m, i) => `
-          <div class="brow ${m.me ? "me" : ""}">
-            <span class="rank">${i + 1}</span>${avatar(m)}
-            <div class="who"><b>${esc(m.name || "Anonymous")}${m.me ? " (you)" : ""}</b><span class="muted">${fmtId(m.id)}${m.me ? "" : " · " + ago(m.t)}${m.cloud ? " · synced" : ""}</span></div>
-            <div class="bwrap"><div class="bbar"><i style="width:${(100 * m.solved / total).toFixed(1)}%"></i></div><span class="bnum">${m.solved}/${total}</span></div>
-            <div class="wcells">${m.weeks.map((f, wi) => `<span class="wcell" style="--f:${f.toFixed(2)}" title="Week ${wi + 1}: ${Math.round(f * 100)}%"></span>`).join("")}</div>
-            ${m.me ? `<span></span>` : `<button class="icon-btn small" data-g="remove" data-id="${m.id}" title="Remove from my board" aria-label="Remove">✕</button>`}
-          </div>`).join("")}
-        ${members.length < 2 ? `<p class="hint">Only you so far. Send your progress link to a friend and ask for theirs.</p>` : ""}
-      </section>`;
+      <section class="card board" id="grp-board">${boardHTML(members)}</section>
+      ${cloud && prof.group ? `<section class="card feed" id="grp-feed">${feedHTML(members)}</section>` : ""}`;
     paintSync();
   }
   function pendingHTML(m) {
@@ -296,6 +394,7 @@
       await cloudGroup();
     } catch (e) { sync.status = "Sync failed: " + e.message; }
     if (!document.getElementById("view-group").hidden) render();
+    paintBadge();
   }
 
   document.addEventListener("click", (e) => {
@@ -333,6 +432,9 @@
     }
     if (a === "clear-cloud") { prof.cloud = null; saveProf(); sync.cloudMembers = []; render(); }
   });
+  document.addEventListener("change", (e) => {
+    if (e.target.id === "me-share-page") { prof.sharePage = e.target.checked; saveProf(); ping(); }
+  });
   document.addEventListener("input", (e) => {
     if (e.target.id === "me-name") {
       prof.name = e.target.value.slice(0, 40); saveProf(); paintChip(); onProgress();
@@ -348,10 +450,15 @@
     else pending = m;
   }
 
+  let pageTimer = null;
   function boot() {
     paintChip();
-    if (cloudCfg()) refreshCloud(true);
+    if (cloudCfg()) refreshCloud(true).then(() => ping());
+    setInterval(() => tick(false), 10000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(true); });
+    // tell the group where you went, once you've stayed on a page for a few seconds
+    window.addEventListener("hashchange", () => { clearTimeout(pageTimer); pageTimer = setTimeout(ping, 4000); });
   }
 
-  window.SQLM_GROUP = { render, onProgress, handleJoin, boot, profile: () => prof, _sha256: sha256hex, _idOf: idOf, _parse: parsePayload };
+  window.SQLM_GROUP = { render, onProgress, handleJoin, boot, profile: () => prof, _tick: tick, _sha256: sha256hex, _idOf: idOf, _parse: parsePayload };
 })();
