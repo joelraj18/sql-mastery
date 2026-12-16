@@ -14,5 +14,5 @@
 window.SQLM_CONFIG = {
   supabaseUrl: "https://pacvdtkdocgmhwlsbood.supabase.co",
   supabaseAnonKey: "sb_publishable_OBzAIFbpQ7ZvMP4AfFgJ3w_0udKZpv3",   // publishable key: safe to be public
-  defaultGroup: "",      // optional group name new visitors join automatically
+  defaultGroup: "sql-squad",   // group new visitors join automatically (they can change it on the Group page)
 };

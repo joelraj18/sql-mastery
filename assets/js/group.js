@@ -134,8 +134,10 @@
   const sync = { status: "", last: 0, cloudMembers: [], busy: false };
   async function cloudSave() {
     if (!cloudCfg()) return;
-    // nothing worth storing yet (no name, no group, nothing solved): don't create a row
-    if (!prof.group && !prof.name && !Object.keys(app().state.done).length) { sync.status = "ok"; sync.last = Date.now(); paintSync(); return; }
+    // nothing worth storing yet (no name, nothing solved, no group of their own choosing): don't create a row,
+    // so visitors who only browse don't fill the default group's board
+    const autoGroup = !prof.group || prof.group.toLowerCase() === String(cfg.defaultGroup || "").toLowerCase();
+    if (autoGroup && !prof.name && !Object.keys(app().state.done).length) { sync.status = "ok"; sync.last = Date.now(); paintSync(); return; }
     try {
       await rpc("sqlm_save", { p_code: prof.code, p_name: prof.name, p_grp: prof.group, p_bits: myBits(), p_solved: Object.keys(app().state.done).length });
       sync.status = "ok"; sync.last = Date.now();
