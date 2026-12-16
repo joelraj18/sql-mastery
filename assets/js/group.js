@@ -122,7 +122,9 @@
     const c = cloudCfg(); if (!c) throw new Error("not configured");
     const r = await fetch(`${c.url}/rest/v1/rpc/${fn}`, {
       method: "POST",
-      headers: { apikey: c.key, Authorization: `Bearer ${c.key}`, "Content-Type": "application/json", Accept: "application/json" },
+      // legacy anon keys are JWTs (eyJ…) and also go in Authorization; new sb_publishable_… keys only in apikey
+      headers: Object.assign({ apikey: c.key, "Content-Type": "application/json", Accept: "application/json" },
+        /^eyJ/.test(c.key) ? { Authorization: `Bearer ${c.key}` } : {}),
       body: JSON.stringify(args),
     });
     const txt = await r.text();
@@ -242,9 +244,9 @@
           <label class="field"><span>Use your access code from another device</span>
             <div class="code-row"><input id="use-code" placeholder="SQLM-XXXX-XXXX-XXXX"><button class="btn small" data-g="use-code">Sign in</button></div></label>
           <details class="cloud-setup"><summary>${cloud ? "Live sync settings" : "Turn on live sync (optional, free)"}</summary>
-            <p class="hint">Live sync needs a free <a href="https://supabase.com" target="_blank" rel="noopener">Supabase</a> project. Run <code>supabase/schema.sql</code> from this repo in its SQL editor, then paste the project URL and anon key here, or put them in <code>assets/js/config.js</code> so every visitor gets them.</p>
+            <p class="hint">Live sync needs a free <a href="https://supabase.com" target="_blank" rel="noopener">Supabase</a> project. Run <code>supabase/schema.sql</code> from this repo in its SQL editor, then paste the project URL and publishable key here, or put them in <code>assets/js/config.js</code> so every visitor gets them.</p>
             <label class="field"><span>Project URL</span><input id="cl-url" placeholder="https://xxxx.supabase.co" value="${esc((prof.cloud && prof.cloud.url) || "")}"></label>
-            <label class="field"><span>Anon public key</span><input id="cl-key" placeholder="eyJhbGciOi…" value="${esc((prof.cloud && prof.cloud.key) || "")}"></label>
+            <label class="field"><span>Publishable key (sb_publishable_…) or legacy anon key (eyJ…)</span><input id="cl-key" placeholder="sb_publishable_…" value="${esc((prof.cloud && prof.cloud.key) || "")}"></label>
             <button class="btn small" data-g="save-cloud">Save</button> ${prof.cloud ? `<button class="btn small ghost" data-g="clear-cloud">Remove</button>` : ""}
           </details>
         </section>
@@ -324,7 +326,7 @@
     if (a === "dismiss") { pending = null; render(); }
     if (a === "save-cloud") {
       const url = document.getElementById("cl-url").value.trim(), key = document.getElementById("cl-key").value.trim();
-      if (!/^https:\/\/.+/.test(url) || key.length < 20) { toast("Enter the https URL and the anon key"); return; }
+      if (!/^https:\/\/.+/.test(url) || key.length < 20) { toast("Enter the https URL and the publishable / anon key"); return; }
       prof.cloud = { url, key }; saveProf(); render(); refreshCloud(true);
     }
     if (a === "clear-cloud") { prof.cloud = null; saveProf(); sync.cloudMembers = []; render(); }

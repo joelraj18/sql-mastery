@@ -50,7 +50,8 @@ Share links work with no setup. For automatic sync across people and devices:
 2. In its **SQL editor**, run [`supabase/schema.sql`](supabase/schema.sql). It creates one locked table and three
    functions (`sqlm_save`, `sqlm_load`, `sqlm_group`). Visitors can only call those functions; a row can only be
    changed with the access code that created it.
-3. In **Project Settings → API**, copy the project URL and the `anon` public key into
+3. In **Project Settings → API Keys**, copy the project URL and the **publishable** key (`sb_publishable_…`;
+   older projects show a legacy `anon` key starting `eyJ…`, which also works) into
    [`assets/js/config.js`](assets/js/config.js) (optionally set `defaultGroup`), commit and push.
 
 (Anyone can also paste a URL and key on the Group page to try it without editing the repo.)
