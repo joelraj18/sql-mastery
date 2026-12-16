@@ -81,8 +81,10 @@ SET search_path TO public, compat;`;
   function variants(seed) {
     if (!seed || !seed.tables) return [];
     const out = [];
-    const add = (kind, label, mut) => { const s = clone(seed); mut(s); out.push({ kind, label, seed: s }); };
-    seed.tables.forEach((t, ti) => {
+    let ti = 0;
+    const add = (kind, label, mut) => { const s = clone(seed); mut(s); out.push({ kind, label, seed: s, table: ti }); };
+    seed.tables.forEach((t, i) => {
+      ti = i;
       if (!t.rows.length) return;
       // empty table
       add("empty", `${t.name} has no rows`, (s) => { s.tables[ti].rows = []; });
@@ -201,6 +203,18 @@ SET search_path TO public, compat;`;
 
   /* ---------------- PostgreSQL errors in plain words ---------------- */
   const ERRS = [
+    [/function round\(double precision, integer\) does not exist/i, "In PostgreSQL `ROUND(x, 2)` needs a numeric value: write `ROUND(x::numeric, 2)` (or multiply by `1.0` and cast)."],
+    [/missing FROM-clause entry for table "([^"]+)"/i, (m) => `You wrote \`${m[1]}.something\`, but no table or alias called \`${m[1]}\` is in FROM/JOIN. Check the alias you gave the table.`],
+    [/invalid reference to FROM-clause entry for table "([^"]+)"/i, (m) => `Once you give \`${m[1]}\` an alias (\`FROM ${m[1]} t\`), you must use the alias (\`t.col\`), not the table name.`],
+    [/operator does not exist: (\w[\w ]*?) ([^\s\w]+) (\w[\w ]*)/i, (m) => `You compared a ${m[1]} with a ${m[3]} using \`${m[2]}\`. The two sides must have the same type: quote text values ('x'), or cast one side (\`col::date\`, \`col::int\`).`],
+    [/invalid input syntax for type (\w+)(?: precision)?: "([^"]*)"/i, (m) => `The value '${m[2]}' can't be read as a ${m[1]}. Check the literal's format (dates look like '2024-01-31').`],
+    [/unterminated quoted (string|identifier)/i, "A quote was opened but never closed. Text values use single quotes on both sides: 'like this'."],
+    [/syntax error at end of input/i, "The query ended too early: usually a missing closing parenthesis `)` or an unfinished clause (e.g. a trailing AND or comma)."],
+    [/argument of (WHERE|HAVING|AND|OR|JOIN\/ON) must be type boolean/i, (m) => `${m[1]} needs a true/false condition (like \`col = 5\`), not just a value.`],
+    [/each (UNION|INTERSECT|EXCEPT) query must have the same number of columns/i, (m) => `Every part of a ${m[1]} must return the same number of columns, in the same order.`],
+    [/(UNION|CASE) types (\w[\w ]*) and (\w[\w ]*) cannot be matched/i, (m) => `The ${m[1]} mixes ${m[2]} and ${m[3]} values. Make every branch the same type (cast one of them).`],
+    [/for SELECT DISTINCT, ORDER BY expressions must appear in select list/i, "With SELECT DISTINCT you can only ORDER BY columns that are in the SELECT list."],
+    [/column "([^"]+)" must appear in the GROUP BY clause/i, (m) => `\`${m[1]}\` is in SELECT but not in GROUP BY. After grouping there is one row per group, so every other column needs an aggregate (COUNT, SUM, MAX…) or must be added to GROUP BY.`],
     [/must appear in the GROUP BY clause or be used in an aggregate function/i, "Every SELECT column must either be in GROUP BY or inside an aggregate (one value per group)."],
     [/aggregate functions are not allowed in WHERE/i, "Aggregates can't go in WHERE (it runs before grouping). Use HAVING."],
     [/window functions are not allowed in WHERE/i, "Window functions run after WHERE. Compute them in a CTE/subquery, then filter."],
@@ -218,6 +232,175 @@ SET search_path TO public, compat;`;
     return "";
   }
 
+
+  /* ---------------- techniques used (for "solve it another way") ---------------- */
+  const TECH = [
+    ["window", "window functions", /\bOVER\s*\(/i],
+    ["cte", "CTEs (WITH)", /^\s*WITH\b/i],
+    ["subquery", "subqueries", /(?<!\bAS\s{0,20})\(\s*SELECT\b/i],
+    ["selfjoin", "a self-join", null],
+    ["leftjoin", "LEFT JOIN", /\bLEFT\s+(OUTER\s+)?JOIN\b/i],
+    ["exists", "EXISTS / NOT EXISTS", /\bEXISTS\s*\(/i],
+    ["groupby", "GROUP BY", /\bGROUP\s+BY\b/i],
+    ["limit", "LIMIT / OFFSET", /\b(LIMIT|OFFSET|FETCH\s+FIRST)\b/i],
+    ["union", "UNION", /\bUNION\b/i],
+    ["case", "CASE", /\bCASE\b/i],
+    ["distinct", "DISTINCT", /\bSELECT\s+DISTINCT\b/i],
+  ];
+  function techniques(sql) {
+    const s = strip(sql || "");
+    const out = new Set();
+    TECH.forEach(([k, , re]) => { if (re && re.test(s)) out.add(k); });
+    const from = [...s.matchAll(/\bFROM\s+([A-Za-z_]\w*)/gi)].map((m) => m[1].toLowerCase());
+    const join = [...s.matchAll(/\bJOIN\s+([A-Za-z_]\w*)|,\s*([A-Za-z_]\w*)\s+(?:AS\s+)?[A-Za-z_]\w*\s*(?=WHERE|$)/gi)].map((m) => (m[1] || m[2]).toLowerCase());
+    if (join.some((n, i) => from.includes(n) || join.indexOf(n) !== i)) out.add("selfjoin");
+    return out;
+  }
+  const techName = (k) => (TECH.find((t) => t[0] === k) || [k, k])[1];
+
+  /* ---------------- fill-in-the-blanks skeleton (a hint, not the answer) ---------------- */
+  const KEEP = new Set(("SELECT AS FROM WHERE AND OR NOT IN IS NULL JOIN LEFT RIGHT INNER OUTER FULL CROSS ON USING GROUP BY ORDER HAVING LIMIT OFFSET " +
+    "DISTINCT WITH RECURSIVE UNION ALL EXCEPT INTERSECT CASE WHEN THEN ELSE END OVER PARTITION ROWS RANGE BETWEEN PRECEDING FOLLOWING CURRENT ROW " +
+    "UNBOUNDED ASC DESC EXISTS LIKE COUNT SUM AVG MIN MAX ROW_NUMBER RANK DENSE_RANK NTILE LAG LEAD FIRST_VALUE LAST_VALUE COALESCE NULLIF ROUND CAST " +
+    "INTERVAL EXTRACT DATE_TRUNC FILTER NULLS FIRST LAST LATERAL VALUES STRING_AGG GENERATE_SERIES ABS GREATEST LEAST").split(" "));
+  function skeleton(sql) {
+    const src = String(sql || "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/--[^\n]*/g, "");
+    const toks = LAB().scan(src);
+    let out = "", at = 0;
+    const gap = (g) => g.replace(/\b\d+(\.\d+)?\b/g, "___");
+    toks.forEach((t) => {
+      out += gap(src.slice(at, t.s));
+      if (t.t === "str") out += "___";
+      else if (t.t === "w") out += KEEP.has(t.v) ? src.slice(t.s, t.e).toUpperCase() : "___";
+      else out += src.slice(t.s, t.e);
+      at = t.e;
+    });
+    out += gap(src.slice(at));
+    let prev;
+    do {
+      prev = out;
+      out = out.replace(/___\s*\.\s*___/g, "___").replace(/___(\s+AS)?\s+___/gi, "___").replace(/___\s*(::|[-+*/%|])\s*___/g, "___").replace(/___\s*\(\s*___\s*\)/g, "___");
+    } while (out !== prev);
+    return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  /* ---------------- performance review + index ideas ---------------- */
+  const NOT_ALIAS = /^(ON|USING|LEFT|RIGHT|INNER|FULL|CROSS|JOIN|WHERE|GROUP|ORDER|HAVING|LIMIT|UNION|WINDOW|NATURAL|OUTER|LATERAL)$/i;
+  function aliasMap(s, seed) {
+    const names = new Map((seed ? seed.tables : []).map((t) => [t.name.toLowerCase(), t]));
+    const m = new Map();
+    for (const x of s.matchAll(/\b(?:FROM|JOIN)\s+([A-Za-z_]\w*)(?:\s+(?:AS\s+)?([A-Za-z_]\w*))?/gi)) {
+      const t = names.get(x[1].toLowerCase()); if (!t) continue;
+      const a = x[2] && !NOT_ALIAS.test(x[2]) ? x[2].toLowerCase() : t.name.toLowerCase();
+      m.set(a, t); m.set(t.name.toLowerCase(), t);
+    }
+    return m;
+  }
+  const colOf = (t, c) => (t.cols.find((x) => x[0].toLowerCase() === c.toLowerCase()) || [null])[0];
+  // the text of every WHERE / ON clause (roughly: up to the next clause keyword)
+  const condTexts = (s) => [...s.matchAll(/\b(WHERE|ON|HAVING)\b([\s\S]*?)(?=\b(?:GROUP|ORDER|HAVING|LIMIT|UNION|JOIN|LEFT|RIGHT|INNER|FULL|CROSS|WINDOW|SELECT|WHERE)\b|;|$)/gi)].map((m) => ({ kw: m[1].toUpperCase(), text: m[2] }));
+
+  function indexIdeas(sql, seed) {
+    const s = strip(sql || ""), A = aliasMap(s, seed), ideas = [];
+    const single = new Set([...A.values()]).size === 1 ? [...A.values()][0] : null;
+    const add = (t, cols, why) => {
+      if (!t || !cols.length || cols.some((c) => !c)) return;
+      if (cols.length === 1 && t.cols[0] && t.cols[0][0] === cols[0] && /id$/i.test(cols[0])) return; // the primary key is indexed already
+      const key = t.name + "(" + cols.join(", ") + ")";
+      if (!ideas.some((x) => x.key === key)) ideas.push({ key, sql: `CREATE INDEX ON ${t.name} (${cols.join(", ")});`, why });
+    };
+    const ref = (a, c) => { const t = a ? A.get(a.toLowerCase()) : single; return t ? [t, colOf(t, c)] : [null, null]; };
+    condTexts(s).forEach(({ kw, text }) => {
+      if (kw === "HAVING") return;
+      for (const m of text.matchAll(/\b(?:([A-Za-z_]\w*)\.)?([A-Za-z_]\w*)\s*(=|<=|>=|<|>|\bIN\b|\bBETWEEN\b)\s*(?:([A-Za-z_]\w*)\.)?([A-Za-z_]\w*|'|\d|\()/gi)) {
+        if (m[5] === "(" && !/IN/i.test(m[3])) continue; // compared with a subquery
+        const [t1, c1] = ref(m[1], m[2]);
+        if (kw === "ON") {
+          const [t2, c2] = m[4] ? ref(m[4], m[5]) : [null, null];
+          if (t1 && c1) add(t1, [c1], "the JOIN looks up rows by this column");
+          if (t2 && c2) add(t2, [c2], "the JOIN looks up rows by this column");
+        } else if (t1 && c1 && /^['\d(]/.test(m[5])) add(t1, [c1], "the WHERE filters on this column");
+      }
+    });
+    for (const m of s.matchAll(/PARTITION\s+BY\s+(?:([A-Za-z_]\w*)\.)?([A-Za-z_]\w*)(?:\s+ORDER\s+BY\s+(?:([A-Za-z_]\w*)\.)?([A-Za-z_]\w*)(\s+DESC)?)?/gi)) {
+      const [t, c] = ref(m[1], m[2]);
+      const o = m[4] && t ? colOf(t, m[4]) : null;
+      if (t && c) add(t, o ? [c, o + (m[5] ? " DESC" : "")] : [c], "the window sorts each partition; an index in that order can avoid the sort");
+    }
+    return ideas.slice(0, 3);
+  }
+
+  function perfReview(sql, seed, planText) {
+    const s = strip(sql || ""), S = s.toUpperCase(), out = [];
+    const add = (id, msg) => { if (!out.some((x) => x.id === id)) out.push({ id, msg }); };
+    condTexts(s).forEach(({ kw, text }) => {
+      if (kw === "HAVING") return;
+      const f = /\b(YEAR|MONTH|DAY|EXTRACT|DATE|LOWER|UPPER|TRIM|SUBSTR|SUBSTRING|CAST|DATE_TRUNC|DATE_FORMAT|TO_CHAR|COALESCE|IFNULL)\s*\(\s*(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)\b(?!\s*\()/i.exec(text);
+      if (f && !/^(SELECT)$/i.test(f[2])) add("sargable", `\`${f[1].toUpperCase()}(${f[2]} …)\` in ${kw} wraps the column in a function, so a plain index on \`${f[2]}\` can't be used (the condition isn't "sargable"). When you can, compare the bare column with a range, e.g. \`${f[2]} >= '2024-01-01' AND ${f[2]} < '2025-01-01'\`.`);
+      else if (/[A-Za-z_]\w*\s*::\s*\w+\s*(=|<|>|<=|>=)/.test(text)) add("sargable", "Casting a column (`col::type`) inside a condition stops an index on it from being used. Cast the constant instead.");
+      if (kw === "ON" && /\bOR\b/i.test(text)) add("or-join", "`OR` inside a JOIN's ON stops PostgreSQL from using a hash or merge join, so it may compare every pair of rows. Two joins combined with UNION ALL are often faster.");
+    });
+    if (/\bLIKE\s+'%/i.test(sql || "")) add("like", "`LIKE '%…'` with a leading wildcard can't use a normal B-tree index, so it scans the whole table.");
+    if (/\bSELECT\s+DISTINCT\b/.test(S) && /\bJOIN\b/.test(S)) add("distinct-join", "`DISTINCT` after a JOIN often hides a fan-out (one row multiplied by its matches). It works, but the join builds the duplicate rows first. A semi-join (`EXISTS`) or aggregating before the join avoids that.");
+    if (/\bUNION\b(?!\s+ALL)/.test(S)) add("union", "`UNION` sorts or hashes the rows to remove duplicates. If the parts can't overlap (or duplicates are wanted), `UNION ALL` skips that work.");
+    if (/\bNOT\s+IN\s*\(\s*SELECT\b/.test(S)) add("not-in", "`NOT IN (SELECT …)` is hard for the planner (and is wrong when the subquery returns a NULL). `NOT EXISTS` becomes an anti-join, which scales better.");
+    // ORDER BY inside a subquery / CTE with no LIMIT: wasted sort
+    const toks = LAB().scan(sql || ""), opens = [];
+    toks.forEach((t, i) => {
+      if (t.t === "(") opens.push(i);
+      else if (t.t === ")") opens.pop();
+      else if (t.t === "w" && t.v === "ORDER" && t.d > 0 && opens.length) {
+        const o = opens[opens.length - 1], first = toks[o + 1];
+        if (!first || first.t !== "w" || (first.v !== "SELECT" && first.v !== "WITH")) return;
+        let j = o + 1, lim = false;
+        for (; j < toks.length && !(toks[j].t === ")" && toks[j].d === t.d - 1); j++) if (toks[j].d === t.d && toks[j].t === "w" && /^(LIMIT|OFFSET|FETCH)$/.test(toks[j].v)) lim = true;
+        if (!lim) add("inner-order", "An ORDER BY inside a subquery or CTE (without LIMIT) does nothing for the final result: the outer query can reorder rows. It only costs a sort. Sort once, at the end.");
+      }
+    });
+    const plan = planText || "";
+    if (/^\s*(->\s*)?SubPlan\b/m.test(plan) || /[^d] SubPlan \d/.test(plan.replace(/hashed SubPlan/g, ""))) add("correlated", "The plan has a **SubPlan**: a correlated subquery that runs once per outer row (like a loop). On a big table that's slow. A JOIN, a window function or a pre-aggregated CTE usually does it in one pass.");
+    const scans = {};
+    for (const m of plan.matchAll(/Seq Scan on (\w+)/g)) scans[m[1]] = (scans[m[1]] || 0) + 1;
+    Object.entries(scans).forEach(([t, n]) => { if (n >= 3) add("rescans", `The plan reads \`${t}\` ${n} times. A window function or a single CTE can often get the same answer in one pass.`); });
+    return out;
+  }
+
+  /* ---------------- trace: what each step did on the sample data ---------------- */
+  const untag = (h) => String(h || "").replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+  async function trace(sql, seed, budgetMs) {
+    const ST = root.SQLM_STEPS;
+    if (!ST || !seed) return null;
+    let stages;
+    try { stages = ST.plan(sql, seed); } catch (e) { return null; }
+    if (!stages || !stages.length) return null;
+    const t0 = Date.now(), out = [];
+    for (const st of stages.slice(0, 16)) {
+      if (Date.now() - t0 > (budgetMs || 3000)) { out.push({ title: "…", note: "(stopped: trace took too long)" }); break; }
+      let v = null;
+      try { const d = await LAB().withData(seed, (db) => ST.compute(db, st)); v = ST.view(st, d); } catch (e) { v = { note: "error: " + (e.message || e) }; }
+      const ex = untag((v && v.explain) || st.explain).replace(/Hover[^.]*\.\s*/g, "").replace(/Click[^.]*\.\s*/g, "");
+      out.push({ kind: st.kind, sec: st.sec || "", title: untag(st.title), note: untag(v && v.note), explain: ex.length > 260 ? ex.slice(0, 257).replace(/\s\S*$/, "") + "…" : ex });
+    }
+    return out;
+  }
+  async function explainPlan(sql, seed, compat) {
+    const one = LAB().splitStatements ? LAB().splitStatements(sql) : [sql];
+    if (!seed || seed.check || one.length !== 1 || !/^\s*(SELECT|WITH)\b/i.test(one[0])) return "";
+    try {
+      return await LAB().withData(seed, async (db) => {
+        if (compat) await db.exec(COMPAT_SQL);
+        const r = await LAB().q(db, "EXPLAIN (COSTS OFF) " + one[0].replace(/;\s*$/, ""));
+        return r.rows.map((x) => x[0]).slice(0, 40).join("\n");
+      });
+    } catch (e) { return ""; }
+  }
+  // the expected answer on the sample data (for "explain the problem")
+  async function expected(args) {
+    const { seed, refs } = args;
+    if (!seed || !refs || !refs.length) return { none: true };
+    try { return { result: trim(await runOn(seed, refs[0], false)) }; } catch (e) { return { none: true, err: e.message }; }
+  }
+
   /* ---------------- the full check ---------------- */
   // args: { id, sql, refs: [postgres sql...], seed, task }
   async function check(args) {
@@ -231,6 +414,7 @@ SET search_path TO public, compat;`;
     out.ran = true;
     if (mine.err) { out.error = mine.err; out.errorHelp = explainError(mine.err); out.ms = Date.now() - t0; return out; }
     out.shim = mine.notes;
+    out.ranSql = mine.sql;
     const V = await validVariants(id, seed, refs, 10);
     const S = LAB().sameResult;
     out.base = { ok: S(mine.res, V.base), mineRows: mine.res.rows.length, mineCols: mine.res.cols.length, expRows: V.base.rows.length, expCols: V.base.cols.length, mine: trim(mine.res), expect: trim(V.base) };
@@ -241,9 +425,19 @@ SET search_path TO public, compat;`;
       const r = await runMine(v.seed, mine.sql);
       const ok = !r.err && S(r.res, v.expect);
       out.variants.push({ kind: v.kind, label: v.label, ok, err: r.err || null, mineRows: r.res ? r.res.rows.length : null, expRows: v.expect.rows.length });
+      if (!ok && !out.example) {
+        const t = v.seed.tables[v.table];
+        out.example = { label: v.label, data: t ? { name: t.name, cols: t.cols.map((c) => c[0]), rows: t.rows.slice(0, 8), more: Math.max(0, t.rows.length - 8) } : null, mine: r.res ? trim(r.res) : null, expect: trim(v.expect), err: r.err || null };
+      }
     }
     out.confidence = V.refsAgree >= 2 ? "high" : "medium";
     out.ok = out.base.ok && out.variants.every((v) => v.ok);
+    const compat = mine.sql !== sql;
+    out.trace = await trace(mine.sql, seed, 3000);
+    out.plan = await explainPlan(mine.sql, seed, compat);
+    out.perf = perfReview(sql, seed, out.plan);
+    out.indexes = indexIdeas(sql, seed);
+    out.tech = [...techniques(sql)];
     out.ms = Date.now() - t0;
     return out;
   }
@@ -286,12 +480,24 @@ SET search_path TO public, compat;`;
       }
       if (bad.length && r.confidence !== "high") L.push("(Only one reference solution exists, so an edge case may be ruled out by the problem's constraints.)");
       if (r.shim && r.shim.length) L.push(`Note: it was run on PostgreSQL after translating: ${r.shim.join(", ")}.`);
+      if (r.trace && r.trace.length) L.push("How the learner's query ran on the sample data, step by step: " + r.trace.filter((t) => t.note).map((t) => `${t.sec && t.sec !== "Input" ? t.sec + " › " : ""}${t.title}: ${t.note}`).join(" → "));
+      if (r.example && r.example.mine) L.push(`Example of the failing edge case (${r.example.label}): expected ${r.example.expect.rows.length} row(s) ${r.example.expect.rows.slice(0, 3).map((x) => "(" + x.join(", ") + ")").join(" ")}, the learner's query gave ${r.example.mine.rows.length} row(s) ${r.example.mine.rows.slice(0, 3).map((x) => "(" + x.join(", ") + ")").join(" ")}.`);
     } else if (r.note) L.push(r.note);
     r.lint.forEach((l) => L.push("Possible trap: " + l.msg.replace(/`/g, "")));
     return L.join("\n");
   }
 
-  const api = { check, lint, variants, validVariants, shim, explainError, factsText, runMine, COMPAT_SQL, _cache: cache };
+  // performance notes as text for the model
+  function perfText(r) {
+    if (!r) return "";
+    const L = [];
+    (r.perf || []).forEach((p) => L.push("Performance: " + p.msg.replace(/[`*]/g, "")));
+    (r.indexes || []).forEach((x) => L.push(`Index idea: ${x.sql} (${x.why})`));
+    if (r.plan) L.push("EXPLAIN plan:\n" + r.plan.split("\n").slice(0, 14).join("\n"));
+    return L.join("\n");
+  }
+
+  const api = { check, expected, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _cache: cache };
   root.SQLM_CHECK = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

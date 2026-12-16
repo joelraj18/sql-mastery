@@ -948,7 +948,7 @@
   function grid(cols, rows, opt = {}) {
     const body = rows.slice(0, MAX).map((r) => `<tr${r.k != null ? ` data-k="${r.k}"` : ""} class="${r.cls || ""}"${r.attrs || ""}>${r.cells.map((c) =>
       `<td class="${c.cls || ""}"${c.title ? ` title="${esc(c.title)}"` : ""}${c.attrs || ""}>${c.html}</td>`).join("")}</tr>`).join("");
-    return `<div class="vt-wrap sx-tw${opt.wrapCls ? " " + opt.wrapCls : ""}">${opt.caption ? `<div class="sx-cap">${opt.caption}</div>` : ""}<table class="vt sx-t${opt.cls ? " " + opt.cls : ""}"><thead><tr>${cols.map((c) =>
+    return `<div class="vt-wrap sx-tw${opt.wrapCls ? " " + opt.wrapCls : ""}" tabindex="0">${opt.caption ? `<div class="sx-cap">${opt.caption}</div>` : ""}<table class="vt sx-t${opt.cls ? " " + opt.cls : ""}"><thead><tr>${cols.map((c) =>
       `<th class="${c.cls || ""}"${c.title ? ` title="${esc(c.title)}"` : ""}>${c.html != null ? c.html : esc(c.label)}</th>`).join("")}</tr></thead><tbody>${body ||
       `<tr><td colspan="${cols.length || 1}" class="lab-none">(no rows)</td></tr>`}</tbody></table></div>${rows.length > MAX ? `<div class="lab-more">… ${rows.length - MAX} more rows</div>` : ""}`;
   }

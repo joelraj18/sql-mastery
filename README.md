@@ -67,6 +67,20 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     asks before downloading. **Voice** uses Whisper (base.en, 77 MB; tiny and small also offered) in a Web
     Worker, with SQL-word clean-up (“co alesce” → `COALESCE`). Replies can be read aloud. Everything runs on
     your device: nothing you say or type is sent anywhere.
+  - **Level** (Beginner / Intermediate / Expert, asked on first use, changeable at the top of the chat)
+    changes the tone, depth and quick actions:
+    - *Beginner*: **Explain the problem** (plain words, what each table holds, the expected output on the
+      sample data), **Explain a term** (a 36-term glossary: JOIN, GROUP BY vs HAVING, NULL, window functions…,
+      with examples on a made-up schema so they never give away an answer), hints that build up from a nudge
+      to a fill-in-the-blanks skeleton, and every SQL term explained in replies.
+    - *Expert*: **Performance review** (EXPLAIN plan, correlated SubPlans, non-sargable filters, repeated
+      scans, index ideas, complexity of the approach), **Solve it another way** (a challenge to drop the
+      technique you used, verified on the next check), **Harder follow-ups**, trade-offs for the talk track,
+      and stats against an expert bar (correct on the first check, no hints, time vs the interview target).
+  - Every check card shows **your result vs the expected one** (differing rows highlighted), the **edge case
+    that breaks it** (its data, the expected and your output), **how your query ran step by step** (rows after
+    each JOIN / WHERE / GROUP BY…) and **▶ Step through it visually**, which opens the step-through visualizer
+    on your own query.
   - Without WebGPU you get the built-in **offline coach**: the same query checks, progressive hints, edge
     cases, a scripted mock interview, talk-track scripts and a self-check score, all from per-problem
     interview notes (`assets/js/coach-data.js`).
@@ -138,4 +152,5 @@ then visit http://localhost:8000.
 - Group / IDs / sync: `assets/js/group.js`, settings in `assets/js/config.js`.
 - Coach chat: UI, rooms, prompts and the offline coach in `assets/js/coach.js`; models, voice and the
   killable query-check worker in `assets/js/coach-ai.js` (+ `assets/js/workers/`); query checks, edge-case data
-  and lint in `assets/js/coach-check.js`; per-problem interview notes in `assets/js/coach-data.js`.
+  and lint, plus the step trace, EXPLAIN, performance review, index ideas and hint skeletons, in
+  `assets/js/coach-check.js`; per-problem interview notes and the beginner glossary in `assets/js/coach-data.js`.

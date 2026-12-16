@@ -10,7 +10,8 @@
   "use strict";
   const AI = () => window.SQLM_AI;
   const APP = () => window.SQLM_APP || {};
-  const DATA = window.COACH_DATA || {}, TALK = window.COACH_TALK || {}, RUBRIC = window.COACH_RUBRIC || [];
+  const DATA = window.COACH_DATA || {}, TALK = window.COACH_TALK || {}, RUBRIC = window.COACH_RUBRIC || [], GLOSS = window.COACH_GLOSSARY || [];
+  const CK = () => window.SQLM_CHECK || null; // pure helpers (skeleton, techniques), loaded on the page too
   const SOL = window.SOLUTIONS || {}, SEEDS = window.SEEDS || {};
   const PATS = Object.fromEntries((window.PATTERNS || []).map((p) => [p.id, p]));
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -22,6 +23,11 @@
     del(k) { try { localStorage.removeItem(k); } catch (e) { /* ignore */ } },
   };
   const ENGINE = () => window.SQLM_COACH_ENGINE || null; // test hook
+
+  /* learner level: changes the tone, the depth and the quick actions */
+  const LEVELS = [["beginner", "Beginner"], ["intermediate", "Intermediate"], ["expert", "Expert"]];
+  let level = LS.get("sqlm.coach.level", "");
+  const lvl = () => (LEVELS.some((x) => x[0] === level) ? level : "intermediate");
 
   /* =====================================================================
      STORAGE: IndexedDB rooms (+ a small count index for the row badges)
@@ -103,6 +109,11 @@
     interviewer: "MODE = INTERVIEWER. You are a friendly but rigorous interviewer at a top tech company. Stay in character. Ask ONE question at a time and wait. Start by stating the problem briefly and inviting clarifying questions. Answer clarifying questions using the TABLES and INTERVIEW NOTES. Push back on vague answers, probe edge cases, then ask a follow-up. When the learner says they are done or asks for feedback, score each rubric item 1-5 with one line of evidence each, then the top 2 things to improve.",
     talk: "MODE = TALK TRACK. Teach HOW TO SAY IT out loud while solving. Give short first-person lines the learner can actually say, following: restate → clarify → plan (name the pattern and the grain) → build step by step → test edge cases → wrap up (complexity, indexes). When the learner gives an explanation, rewrite it into a clearer spoken version and list what was missing.",
   };
+  const LEVEL_RULES = {
+    beginner: "LEARNER LEVEL = BEGINNER (new to SQL). Use plain everyday words. The first time you use a SQL term (JOIN, GROUP BY, NULL, CTE, window function…) explain it in a short clause. Use tiny concrete examples with the sample rows. One idea at a time, in small steps; end by asking them to try ONE small thing (e.g. run SELECT * FROM a table and look). Be warm and encouraging, but honest about mistakes. Up to 220 words.",
+    intermediate: "LEARNER LEVEL = INTERMEDIATE (knows the basics, preparing for interviews). Be direct, explain the why behind each point, and connect it to the pattern. Under 170 words.",
+    expert: "LEARNER LEVEL = EXPERT (interview-ready, wants to be pushed). Be terse; skip basics. Hold senior standards: every edge case, exact output, naming trade-offs between approaches (window vs self-join vs correlated subquery vs aggregation), time complexity, indexes, behaviour at scale (100M rows), and dialect differences. Challenge vague or hand-wavy claims and ask for precision. Under 130 words.",
+  };
   function systemPrompt(p, room) {
     const D = DATA[p.id] || {}, locked = practiceLocked(p);
     const L = [];
@@ -117,13 +128,22 @@
     else L.push("The learner is in Practice mode: you do not have the reference solution. Never write the full solution; give hints only.");
     L.push(`RUBRIC: ${RUBRIC.map((r) => r[0]).join(", ")}.`);
     L.push(MODE_RULES[room.mode] || MODE_RULES.coach);
-    L.push("RULES: Be concise (under 170 words unless asked for more), use short bullets, plain words. Use only the table and column names listed. Claims about whether the learner's SQL is correct must come ONLY from a FACTS block (an automatic run of their query); if there are no FACTS, say you haven't run it and suggest pressing 'Check my query'. If FACTS say it is correct, say so plainly. Never invent results. Format SQL in ```sql blocks.");
+    L.push(LEVEL_RULES[lvl()]);
+    if (room.challenge) L.push(`ACTIVE CHALLENGE: the learner is re-solving this WITHOUT ${room.challenge.name}. Hold them to it.`);
+    L.push("RULES: Keep to the length above unless asked for more, use short bullets. Use only the table and column names listed. Claims about whether the learner's SQL is correct must come ONLY from a FACTS block (an automatic run of their query); if there are no FACTS, say you haven't run it and suggest pressing 'Check my query'. If FACTS say it is correct, say so plainly. Never invent results. Format SQL in ```sql blocks.");
     return L.join("\n\n");
   }
   const INTENT_NOTE = {
     hint1: "The learner asked for a SMALL hint: name the kind of problem/pattern and ask one guiding question. No SQL.",
     hint2: "The learner asked for a BIGGER hint: explain the key idea in one or two sentences. No full SQL.",
     hint3: "The learner asked for the STRUCTURE: outline the query as numbered steps (CTE names, clauses), no full SQL.",
+    hint4: "The learner asked for a fill-in-the-blanks skeleton. Show the SKELETON given below in a ```sql block exactly as given (blanks are ___), and explain in one line what goes in each blank, without filling them in.",
+    explain: "Explain the PROBLEM itself in plain words (not the solution): what each table holds, what one output row means, and why the rows in EXPECTED OUTPUT qualify (walk through one row by hand). Do not give SQL. End with the first small step to try.",
+    term: "Answer the learner's question about SQL terms using the DEFINITIONS given, with a tiny example on THIS problem's tables. Don't reveal the solution.",
+    perf: "Give a performance review of the learner's query using the FACTS (performance notes, index ideas, EXPLAIN plan): what would be slow at 100M rows and why, the index you'd add, the time complexity of the approach, and one alternative. Then what to SAY about performance in an interview.",
+    alt: "The learner solved it (or is trying to) and wants to be stretched. Present the CHALLENGE given below and, without SQL, one sentence on how the other approach works. Ask which approach they'd pick in production and why.",
+    follow: "Ask one harder follow-up question for this problem (changed requirement, scale, or a tricky edge case). Ask only the question; wait for their answer.",
+    tradeoffs: "List the trade-offs worth saying out loud for this problem: alternative approaches, readability vs performance, indexes, and how each handles ties/NULLs. Give them as short first-person lines.",
     edges: "List the edge cases worth testing for this problem as bullets, and for each say what the correct output should do.",
     approach: "Review the learner's approach.",
     "iv-start": "Begin the mock interview now: briefly present the problem as an interviewer would, then ask if they have clarifying questions.",
@@ -137,9 +157,10 @@
   };
   const est = (s) => Math.ceil(String(s).length / 3.3);
   // fit the conversation into the model's 4k window: newest turns first
-  function buildMessages(p, room, intent) {
+  function buildMessages(p, room, intent, extra) {
     let sys = systemPrompt(p, room);
     if (intent && INTENT_NOTE[intent]) sys += `\n\nCURRENT REQUEST: ${INTENT_NOTE[intent]}`;
+    if (extra) sys += "\n\n" + extra;
     const budget = 3300 - est(sys) - 700; // leave room for the reply
     const turns = [];
     let used = 0, dropped = false;
@@ -148,7 +169,12 @@
     for (let i = msgs.length - 1; i >= 0; i--) {
       const m = msgs[i];
       let role = m.r === "assistant" ? "assistant" : "user", content = m.t;
-      if (m.r === "check") { if (lastFactsKept) continue; lastFactsKept = true; content = `FACTS (automatic run of the learner's query on PostgreSQL):\n${m.facts}\nThe query was:\n${m.sql}`; }
+      if (m.r === "check") {
+        if (lastFactsKept) continue;
+        lastFactsKept = true;
+        const perf = (intent === "perf" || lvl() === "expert") && m.perfFacts ? "\n" + m.perfFacts : "";
+        content = `FACTS (automatic run of the learner's query on PostgreSQL):\n${m.facts}${perf}\nThe query was:\n${m.sql}`;
+      }
       const c = est(content);
       if (used + c > budget) { dropped = true; if (m.r !== "check") break; else continue; }
       used += c; turns.unshift({ role, content });
@@ -184,6 +210,19 @@
     { k: "ratio", sql: /\*\s*1\.0|100\.0|::\s*(numeric|decimal)|ROUND\s*\(/i, say: /rate|ratio|percent|fraction|share|round|divid/i, q: "How will you turn counts into a rate, and avoid integer division?" },
     { k: "rec", sql: /\bRECURSIVE\b/i, say: /recursi|hierarch|level by level|tree/i, q: "Is there a hierarchy to walk level by level?" },
   ];
+  const C2G = { left: "left", anti: "anti", self: "self", group: "group", having: "having", distinct: "distinct", rank: "rank", lag: "lag", frame: "running", running: "running", cte: "cte", union: "union", case: "case", null: "null", date: "date", ratio: "intdiv", rec: "recursive" };
+  const gloss = (k) => GLOSS.find((g) => g.k === k);
+  // examples use a made-up schema, so they're shown without the "Try it / Check" buttons
+  const glossLine = (g, ex) => `**${g.n}:** ${g.d}${ex && g.x ? `\n\`\`\`eg\n${g.x}\n\`\`\`` : ""}${g.t ? `\n*Tip:* ${g.t}` : ""}`;
+  // "what is a CTE?", "difference between WHERE and HAVING", "explain dense rank"
+  const TERM_Q = /\b(what('?s| is| are| does| do)|explain|meaning|mean\b|define|definition|difference|vs\.?|versus|how does|how do)\b/i;
+  function termsIn(text) {
+    const t = String(text || "");
+    const hits = GLOSS.map((g) => { const m = g.re.exec(t); return m ? { g, a: m.index, b: m.index + m[0].length } : null; }).filter(Boolean);
+    // "LEFT JOIN" shouldn't also count as "JOIN": drop matches inside a longer one
+    return hits.filter((h) => !hits.some((o) => o !== h && o.a <= h.a && o.b >= h.b && o.b - o.a > h.b - h.a)).sort((x, y) => x.a - y.a).map((h) => h.g);
+  }
+  const isTermQ = (text) => TERM_Q.test(text) && (/\?\s*$/.test(text) || text.length < 90) && termsIn(text).length > 0 && !extractSQL(text);
   function selfJoin(sql) {
     const names = [...sql.matchAll(/\b(?:FROM|JOIN)\s+([A-Za-z_]\w*)/gi)].map((m) => m[1].toLowerCase());
     return names.some((n, i) => names.indexOf(n) !== i);
@@ -211,17 +250,50 @@
     if (shown.length) { L.push("**Make sure you avoid these common traps:**"); shown.forEach((f) => L.push("- " + f)); }
     const edgeWords = /null|tie|duplicate|empty|zero|no rows|missing|same/i;
     if (!edgeWords.test(text) && D.e && D.e.length) L.push(`**Edge case to mention out loud:** ${D.e[0]}`);
-    if (!/one row per|grain|per (user|customer|day|product|department|employee)/i.test(text)) L.push("**Interview tip:** state the grain: \"the result has one row per ___\".");
+    const lv = lvl();
+    if (lv === "beginner") {
+      const g = miss.length && gloss(C2G[miss[0].k]);
+      if (g) L.push(`**A word that may help:** ${glossLine(g, false)}`);
+      if (!/one row per|grain/i.test(text)) L.push("**Try saying:** \"Each row of my answer is one ___\" (one customer? one day?). Knowing that makes the rest easier.");
+      L.push("Not sure where to start? Press **Explain the problem**, or ask me \"what is a JOIN?\" (any term).");
+    } else {
+      if (!/one row per|grain|per (user|customer|day|product|department|employee)/i.test(text)) L.push("**Interview tip:** state the grain: \"the result has one row per ___\".");
+      if (lv === "expert" && !/index|complexit|O\(|scan|scale|alternativ|instead|trade.?off/i.test(text)) L.push("**Senior bar:** say the complexity, the index you'd want, and one alternative approach and why you didn't pick it.");
+    }
     return L.join("\n");
+  }
+  // the plan as numbered steps, from the building blocks the reference uses
+  function planSteps(p) {
+    const ORDER = ["cte", "rec", "self", "left", "anti", "case", "group", "having", "rank", "lag", "running", "frame", "distinct", "union", "null", "date", "ratio"];
+    const SAY = {
+      cte: "Build it in named steps (CTEs) and check each one.", rec: "Start from the top level, then add one level at a time (recursive CTE).",
+      self: "Join the table to itself with two aliases to compare rows.", left: "LEFT JOIN so rows without a match are kept.", anti: "Keep only the rows that have no match.",
+      case: "Use CASE to treat some rows differently.", group: "GROUP BY the output's grain and aggregate.", having: "Filter the groups (HAVING) after counting.",
+      rank: "Rank rows inside each group and keep the ones you need (mind ties).", lag: "Compare each row with the previous/next one (LAG/LEAD).",
+      running: "Add up values over the ordered rows (SUM … OVER).", frame: "Limit the window to the last N rows (a frame).", distinct: "Make sure duplicates don't inflate the result.",
+      union: "Build the separate cases and stack them (UNION ALL).", null: "Decide what NULLs should do and handle them explicitly.", date: "Truncate/compare the dates carefully.", ratio: "Turn counts into a rate without integer division.",
+    };
+    const ks = refConcepts(p).map((c) => c.k);
+    return ORDER.filter((k) => ks.includes(k)).map((k) => SAY[k]);
   }
   function offlineHint(p, room) {
     room.hint = (room.hint || 0) + 1;
-    const lvl = room.hint;
-    const pats = patTitles(p);
-    if (lvl === 1) return `**Hint 1 (nudge):** this is a ${pats.length ? `**${pats.join("** / **")}**` : "classic"} problem. ${(refConcepts(p)[0] || {}).q || "What is the grain of the output?"}`;
-    if (lvl === 2) return `**Hint 2 (key idea):** ${p.idea}`;
-    if (lvl === 3) return `**Hint 3 (traps):**\n${(p.gotchas || []).map((g) => "- " + g).join("\n") || "- " + ((DATA[p.id] || {}).f || [])[0]}\n\nNext step: try writing it, then **Check my query**. If you're still stuck, press **Show solution**.`;
-    return "You've had all the hints. Press **Show solution** to see it, then close it and rewrite it from memory.";
+    const n = room.hint, lv = lvl();
+    const pats = patTitles(p), c0 = refConcepts(p)[0];
+    if (n === 1) {
+      const g = lv === "beginner" && c0 && gloss(C2G[c0.k]);
+      return `**Hint 1 (nudge):** this is a ${pats.length ? `**${pats.join("** / **")}**` : "classic"} problem. ${(c0 || {}).q || "What is the grain of the output?"}${g ? `\n\n${glossLine(g, true)}` : ""}`;
+    }
+    if (n === 2) return `**Hint 2 (key idea):** ${p.idea}${lv === "beginner" ? "\n\nTry it on the sample data by hand first: which rows should end up in the answer?" : ""}`;
+    if (n === 3) {
+      const st = planSteps(p);
+      return `**Hint 3 (plan):**\n${st.length ? st.map((x, i) => `${i + 1}. ${x}`).join("\n") : "1. Start from the main table.\n2. Filter/join to the rows you need.\n3. Shape the output columns."}\n\n**Traps to avoid:**\n${(p.gotchas || []).map((g) => "- " + g).join("\n") || "- " + ((DATA[p.id] || {}).f || [])[0]}`;
+    }
+    if (n === 4) {
+      const sk = CK() && CK().skeleton(refSQL(p, dialectOf(p)));
+      if (sk) return `**Hint 4 (skeleton):** the shape of a working answer. Fill in each \`___\`:\n\`\`\`sql\n${sk}\n\`\`\`\nPut it in **Try it**, fill the blanks, then **Check my query**.`;
+    }
+    return "That was the last hint. Press **Show solution** to see it, then close it and rewrite it from memory.";
   }
   function offlineEdges(p) {
     const D = DATA[p.id] || {};
@@ -270,12 +342,31 @@
       ["Optimisation", sc(1 + (/index|complexity|performance|scan|large table|faster/i.test(mine) ? 3 : 0)), "mentions of indexes / performance"],
     ];
     const low = rows.slice().sort((a, b) => a[1] - b[1]).slice(0, 2);
-    return `**Self-check score (offline estimate):**\n${rows.map((r) => `- **${r[0]}:** ${"★".repeat(r[1])}${"☆".repeat(5 - r[1])} ${r[2]}`).join("\n")}\n\n**Work on next:** ${low.map((r) => RUBRIC.find((x) => x[0] === r[0])[1]).join(" ")}`;
+    return `**Self-check score (offline estimate):**\n${rows.map((r) => `- **${r[0]}:** ${"★".repeat(r[1])}${"☆".repeat(5 - r[1])} ${r[2]}`).join("\n")}\n\n${statsLine(p, room)}\n\n**Work on next:** ${low.map((r) => RUBRIC.find((x) => x[0] === r[0])[1]).join(" ")}`;
+  }
+  const TARGET_MIN = { Easy: 5, Medium: 12, Hard: 20 };
+  function stats(room) {
+    const checks = room.msgs.filter((m) => m.r === "check");
+    const firstOk = checks.findIndex((m) => m.check && m.check.ok);
+    const hints = room.msgs.filter((m) => m.r === "user" && /^hint/.test(m.intent || "")).length;
+    const sol = room.msgs.some((m) => m.intent === "solution");
+    let mins = null;
+    if (room.ivStart) { const ok = checks.find((m) => m.at >= room.ivStart && m.check && m.check.ok); if (ok) mins = (ok.at - room.ivStart) / 60000; }
+    return { attempts: checks.length, firstOk: firstOk < 0 ? null : firstOk + 1, hints, sol, mins };
+  }
+  function statsLine(p, room) {
+    const st = stats(room), L = [];
+    L.push(`Attempts: ${st.attempts}${st.firstOk ? ` (correct on #${st.firstOk})` : ""}`);
+    L.push(`hints: ${st.hints}`);
+    if (st.sol) L.push("solution viewed");
+    if (st.mins != null) { const t = TARGET_MIN[p.diff] || 12; L.push(`time to a correct query: ${st.mins.toFixed(1)} min (interview target ≤ ${t} min for ${p.diff})`); }
+    const bar = lvl() === "expert" ? (st.firstOk === 1 && !st.hints && !st.sol ? "\n**Expert bar met:** correct on the first try with no hints." : "\n**Expert bar:** correct on the first check, no hints, explained out loud.") : "";
+    return `**Your stats:** ${L.join(" · ")}${bar}`;
   }
   function offlineInterview(p, room, text, intent) {
     const D = DATA[p.id] || {};
     if (intent === "iv-start" || !room.iv) {
-      room.iv = 1;
+      room.iv = 1; room.ivStart = Date.now();
       return `**Interviewer:** Here's the problem: ${p.task} The tables are ${SEEDS[p.id] ? SEEDS[p.id].tables.map((t) => "`" + t.name + "`").join(", ") : "described in the task"}. Take a moment. What questions do you have before you start?`;
     }
     if (intent === "iv-score") { room.iv = 0; return offlineScore(p, room); }
@@ -305,7 +396,131 @@
     if (/tie/i.test(q)) return "Good catch: assume ties can happen and handle them as the task says.";
     return "Yes, that's the right assumption.";
   }
-  function offlineReply(p, room, text, intent, check) {
+  /* ---- beginner: explain the problem, explain terms ---- */
+  function linkNote(seed, t, c) {
+    const n = c.toLowerCase();
+    if (c === t.cols[0][0] || !/(_id|id)$/i.test(c) || n === "id") return "";
+    const base = n.replace(/_?id$/, "");
+    const other = seed.tables.find((o) => { const on = o.name.toLowerCase().replace(/s$/, ""); return o !== t && (on === base || base.endsWith(on) || on.endsWith(base)); });
+    if (other) return `\`${c}\` links to \`${other.name}.${other.cols[0][0]}\``;
+    if (/manager|parent|boss|report|referee|referrer/.test(base) && t.cols[0][0].toLowerCase() === "id") return `\`${c}\` points to another row's \`id\` in this same table`;
+    return "";
+  }
+  function offlineExplain(p, exp) {
+    const seed = SEEDS[p.id], L = [`**The task in plain words:** ${p.task}`];
+    if (seed) {
+      L.push("**The tables you get:**");
+      seed.tables.forEach((t) => {
+        const links = t.cols.map((c) => linkNote(seed, t, c[0])).filter(Boolean);
+        L.push(`- \`${t.name}\` (${t.rows.length} sample rows): ${t.cols.map((c) => c[0]).join(", ")}.${links.length ? " " + links.join("; ") + "." : ""}`);
+      });
+    }
+    const r = exp && exp.result;
+    if (r) L.push(`**What the answer looks like** on the sample data: ${r.rows.length + (r.more || 0)} row(s) with the column(s) ${r.cols.map((c) => "`" + c + "`").join(", ")} (table below).`);
+    L.push("**How to start:**");
+    if (seed) L.push(`1. In **Try it**, run \`SELECT * FROM ${seed.tables[0].name};\` and read the rows.`);
+    L.push(`${seed ? 2 : 1}. Find, by hand, which sample rows end up in the answer${r ? " below" : ""}, and say why each one qualifies.`);
+    L.push(`${seed ? 3 : 2}. Say in one sentence what one row of the answer is ("one row per ___"). Then write the query.`);
+    return L.join("\n");
+  }
+  function offlineTerm(p, text) {
+    const hits = termsIn(text).slice(0, 2);
+    if (hits.length) return hits.map((g) => glossLine(g, true)).join("\n\n") + (hits.length === 2 && /differ|vs|versus/i.test(text) ? `\n\n**In short:** they solve different problems. Use the one whose description matches what you need to do to the rows.` : "");
+    return "Which term? Tap one, or type your own question (e.g. \"what's the difference between WHERE and HAVING?\").";
+  }
+  const TERM_ACTS = ["join", "left", "group", "having", "null", "distinct", "case", "subquery", "cte", "window", "rank", "union"];
+
+  /* ---- expert: performance, another way, follow-ups, trade-offs ---- */
+  const COMPLEXITY = {
+    window: "a window function sorts each partition once: about O(n log n), one pass over the data",
+    selfjoin: "a self-join can compare every pair inside a group: up to O(n²) without a good index",
+    subquery: "a correlated subquery runs once per outer row: O(n·m) unless the planner rewrites it",
+    groupby: "GROUP BY is one hash or sort pass: about O(n) to O(n log n)",
+    leftjoin: "a hash join is about O(n + m) with enough memory",
+    exists: "EXISTS / NOT EXISTS becomes a semi/anti-join: about O(n + m) with a hash",
+    limit: "ORDER BY … LIMIT needs a sort (O(n log n)) or a top-N heap; an index on the sort key makes it instant",
+    union: "UNION must de-duplicate (sort or hash); UNION ALL just appends",
+  };
+  function offlinePerf(p, c) {
+    if (!c || !c.ran || c.error) return "Check a working query first (write it in **Try it**, then press **Performance review** again).";
+    const L = [];
+    if ((c.perf || []).length) { L.push("**What would hurt on a big table:**"); c.perf.forEach((x) => L.push("- " + x.msg)); }
+    else L.push("**No red flags** in this query's shape or plan.");
+    if ((c.indexes || []).length) { L.push("**Indexes I'd add (say why out loud):**"); c.indexes.forEach((x) => L.push(`- \`${x.sql}\`: ${x.why}.`)); }
+    const cx = (c.tech || []).map((t) => COMPLEXITY[t]).filter(Boolean);
+    if (cx.length) { L.push("**Cost of your approach:**"); cx.slice(0, 3).forEach((x) => L.push("- " + x.charAt(0).toUpperCase() + x.slice(1) + ".")); }
+    if (c.plan) L.push("The EXPLAIN plan is in the check card above (**Query plan**).");
+    L.push("**Say it in the interview:** \"On a large table I'd want an index on ___ so the join/filter doesn't scan everything. My approach is about ___; the alternative ___ would ___.\"");
+    return L.join("\n");
+  }
+  // every known solution (reference, alternatives) with the techniques it uses
+  function knownSolutions(p) {
+    const out = [];
+    ((SOL[p.id] && SOL[p.id].postgres) || []).forEach((x) => out.push({ label: x.label, sql: x.sql }));
+    if (p.sql) out.push({ label: "Solution", sql: p.sql });
+    (p.alt || []).forEach((x) => out.push({ label: x.label, sql: x.sql }));
+    return CK() ? out.map((x) => ({ ...x, tech: CK().techniques(x.sql) })) : [];
+  }
+  const BAN_ORDER = ["window", "subquery", "selfjoin", "cte", "leftjoin", "exists", "limit", "groupby", "union", "distinct", "case"];
+  function pickChallenge(p, room, sql) {
+    if (!CK()) return null;
+    const used = CK().techniques(sql), known = knownSolutions(p), done = room.doneCh || [];
+    for (const k of BAN_ORDER) {
+      if (!used.has(k) || done.includes(k)) continue;
+      const other = known.find((x) => !x.tech.has(k) && x.label !== "practice");
+      if (other) return { ban: k, name: CK().techName(k), via: other.label && !/^solution$/i.test(other.label) ? other.label : "" };
+    }
+    return null;
+  }
+  function offlineAlt(p, room) {
+    const lc = lastCheckMsg();
+    const sql = lc && lc.check && lc.check.ok ? lc.sql : "";
+    const lv = lvl();
+    if (!sql) {
+      const names = [...new Set(knownSolutions(p).map((x) => x.label).filter((l) => l && !/^solution$/i.test(l)))];
+      return `Solve it first (press **Check my query** until it's ✓), then I'll set you a challenge to solve it a different way.${names.length ? `\n\nKnown approaches for this one: ${names.map((n) => "**" + n + "**").join(", ")}.` : ""}`;
+    }
+    const ch = pickChallenge(p, room, sql);
+    if (!ch) return `Your solution already uses the leanest known approach for this problem. Stretch further:\n- ${((DATA[p.id] || {}).u || ["How would you handle ties differently?"]).slice(0, 2).join("\n- ")}`;
+    room.challenge = ch;
+    return `**Challenge:** solve it again **without ${ch.name}**.${ch.via && lv !== "expert" ? ` (One way: *${ch.via}*.)` : ""}\nWrite it in **Try it** and press **Check my query**: I'll confirm it's correct AND that it avoids ${ch.name}.\n\nThen compare the two out loud: which is easier to read, which scales better, and which would you ship?`;
+  }
+  function offlineFollow(p, room) {
+    const D = DATA[p.id] || {}, u = D.u || ["How would you make this faster on a table with 100M rows?"];
+    room.fu = ((room.fu || 0) % u.length) + 1;
+    const q = u[room.fu - 1];
+    return `**Follow-up:** ${q}\n\nAnswer out loud first (requirement → change to the query → edge cases). If it changes the SQL, write the new version and **Check** that it still passes the original problem where it should.`;
+  }
+  function offlineTradeoffs(p) {
+    const known = knownSolutions(p), lines = ["**Trade-offs worth saying out loud:**"];
+    const labels = [...new Set(known.map((x) => x.label).filter((l) => l && !/^solution$/i.test(l) && l !== "practice"))];
+    if (labels.length) lines.push(`- "There's more than one way: ${labels.join(", ")}. I picked ___ because ___."`);
+    const tech = new Set(); known.forEach((x) => x.tech.forEach((t) => tech.add(t)));
+    [...tech].filter((t) => COMPLEXITY[t]).slice(0, 3).forEach((t) => lines.push(`- "${COMPLEXITY[t].charAt(0).toUpperCase() + COMPLEXITY[t].slice(1)}."`));
+    const ALSO = { selfjoin: "a correlated subquery reads more simply but runs once per row", window: "a self-join or correlated subquery avoids window functions but repeats work", subquery: "a JOIN or a CTE usually scales better than a per-row subquery", groupby: "a window function keeps the detail rows if you need them next to the totals", leftjoin: "NOT EXISTS says \"no match\" more directly and is NULL-safe" };
+    const alt = [...tech].find((t) => ALSO[t]);
+    if (alt) lines.push(`- "Another option: ${ALSO[alt]}."`);
+    lines.push("- \"For readability I'd keep the steps as CTEs; the planner usually inlines them, so it costs nothing.\"");
+    lines.push(`- "On ties and NULLs: ${((DATA[p.id] || {}).e || ["I'd confirm the expected behaviour with you"])[0]}"`);
+    return lines.join("\n");
+  }
+  // after a check during a challenge
+  function challengeNote(room, c, sql) {
+    const ch = room.challenge;
+    if (!ch || !c || !c.ok || !CK()) return "";
+    if (CK().techniques(sql).has(ch.ban)) return `Correct, but it still uses **${ch.name}**: the challenge is to solve it without it.`;
+    room.doneCh = (room.doneCh || []).concat(ch.ban);
+    room.challenge = null;
+    return `🎯 **Challenge complete:** correct on every test, without ${ch.name}. Now say which version you'd ship and why.`;
+  }
+
+  function offlineReply(p, room, text, intent, check, ctx) {
+    if (intent === "explain") return offlineExplain(p, ctx && ctx.exp);
+    if (intent === "term" || (room.mode !== "interviewer" && !intent && isTermQ(text))) return offlineTerm(p, text);
+    if (intent === "perf") return offlinePerf(p, check || lastCheck());
+    if (intent === "alt") return offlineAlt(p, room);
+    if (intent === "follow") return offlineFollow(p, room);
+    if (intent === "tradeoffs") return offlineTradeoffs(p);
     if (room.mode === "interviewer" || /^iv-/.test(intent || "")) {
       const r = offlineInterview(p, room, text, intent);
       return check ? `${nextAfterCheck(p, check)}\n\n${r}` : r;
@@ -332,13 +547,16 @@
       L.push(c.note || "");
     } else if (c.ok) {
       L.push("**Nice.** Now say it out loud in three sentences: the pattern, the grain of the result, and one edge case you handled.");
-      L.push(`Be ready for the follow-up: *${(D.u || [])[0] || "How would you make this faster on a big table?"}*`);
+      if (lvl() === "expert") L.push("**Push further:** **Performance review** (indexes, plan, complexity), **Solve it another way**, or a **Harder follow-up**.");
+      else L.push(`Be ready for the follow-up: *${(D.u || [])[0] || "How would you make this faster on a big table?"}*`);
+      if (lvl() === "beginner") L.push("Then close the solution tabs and write it once more from memory tomorrow: that's what makes it stick.");
     } else if (c.base && c.base.ok) {
       const bad = (c.variants || []).filter((v) => !v.ok);
-      L.push(`**Next:** imagine the data where ${bad[0] ? bad[0].label : "the edge case happens"}. Walk your query through it clause by clause: where does it go wrong?`);
+      L.push(`**Next:** imagine the data where ${bad[0] ? bad[0].label : "the edge case happens"}${c.example ? " (shown in the check above, with the expected and your output)" : ""}. Walk your query through it clause by clause: where does it go wrong?`);
       const q = refConcepts(p).find((x) => /NULL|ties|duplicates|NO match/.test(x.q));
       if (q) L.push(q.q);
     } else {
+      if (lvl() === "beginner") L.push("**Compare the two tables** in the check above (your result vs expected). Then open **How your query ran** and find the step where the row count stops matching what you expect. **▶ Step through it** shows each step visually.");
       if (c.colsNote) L.push("**First** make the columns match exactly (names and order). That's the cheapest fix.");
       if (c.base && c.base.missingN) L.push(`**Trace a missing row**, e.g. \`(${c.base.missing[0]})\`: which clause (JOIN, WHERE, HAVING) drops it?`);
       if (c.base && c.base.extraN) L.push(`**For an extra/wrong row**, e.g. \`(${c.base.extra[0]})\`: which condition should have removed or changed it?`);
@@ -353,16 +571,17 @@
      ===================================================================== */
   function mdToHTML(src) {
     const blocks = [];
-    const keep = (code) => { blocks.push(code.replace(/\n+$/, "")); return `\u0000${blocks.length - 1}\u0000`; };
+    const keep = (code, lang) => { blocks.push({ code: code.replace(/\n+$/, ""), eg: lang === "eg" }); return `\u0000${blocks.length - 1}\u0000`; };
     let s = String(src || "")
       // fenced blocks need a newline after the opening fence (an unclosed one runs to the end while streaming)
-      .replace(/```[ \t]*(\w+)?[ \t]*\n([\s\S]*?)(?:\n?[ \t]*```|$)/g, (m, lang, code) => "\n" + keep(code) + "\n")
+      .replace(/```[ \t]*(\w+)?[ \t]*\n([\s\S]*?)(?:\n?[ \t]*```|$)/g, (m, lang, code) => "\n" + keep(code, lang) + "\n")
       // one-line fences: ```sql SELECT … ```
       .replace(/```(?:sql)?[ \t]+([^`\n]+?)[ \t]*```/gi, (m, code) => keep(code));
     s = esc(s)
       .replace(/`([^`\n]+)`/g, "<code>$1</code>")
       .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
-      .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<i>$2</i>");
+      .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<i>$2</i>")
+      .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, "$1<i>$2</i>");
     const lines = s.split("\n"), out = [];
     let list = null;
     const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
@@ -376,7 +595,8 @@
     }
     close();
     return out.join("").replace(/<p>\u0000(\d+)\u0000<\/p>|\u0000(\d+)\u0000/g, (m, a, b) => {
-      const code = blocks[a != null ? a : b];
+      const { code, eg } = blocks[a != null ? a : b];
+      if (eg) return `<div class="cm-code eg"><pre class="sql">${hl(code)}</pre></div>`;
       return `<div class="cm-code"><pre class="sql">${hl(code)}</pre><div class="cm-code-act"><button type="button" class="btn small ghost" data-cm="copy">Copy</button><button type="button" class="btn small ghost" data-cm="try">Put in Try it</button><button type="button" class="btn small ghost" data-cm="check">Check this</button></div></div>`;
     });
   }
@@ -403,14 +623,29 @@
   };
   const MODES = [["coach", "Coach"], ["interviewer", "Interviewer"], ["talk", "Talk track"]];
   const CHIPS = {
-    coach: [["approach", "Here's my approach…"], ["check", "Check my query"], ["hint", "Give me a hint"], ["edges", "Edge cases to test"], ["solution", "Show solution"]],
-    interviewer: [["iv-start", "Start the interview"], ["check", "Check my query"], ["iv-follow", "Ask me a follow-up"], ["iv-score", "I'm done: score me"]],
-    talk: [["script", "Script for this problem"], ["rewrite", "Rewrite my explanation"], ["opening", "Opening lines"], ["stuck", "What to say when stuck"], ["score", "Score my explanation"]],
+    coach: {
+      beginner: [["explain", "Explain the problem"], ["approach", "Here's my approach…"], ["hint", "Give me a hint"], ["check", "Check my query"], ["term", "Explain a term"], ["solution", "Show solution"]],
+      intermediate: [["approach", "Here's my approach…"], ["check", "Check my query"], ["hint", "Give me a hint"], ["edges", "Edge cases to test"], ["alt", "Solve it another way"], ["solution", "Show solution"]],
+      expert: [["approach", "Here's my approach…"], ["check", "Check my query"], ["perf", "Performance review"], ["alt", "Solve it another way"], ["follow", "Harder follow-up"], ["edges", "Edge cases"], ["solution", "Show solution"]],
+    },
+    interviewer: {
+      beginner: [["iv-start", "Start the interview"], ["check", "Check my query"], ["hint", "I'm stuck: hint"], ["iv-score", "I'm done: score me"]],
+      intermediate: [["iv-start", "Start the interview"], ["check", "Check my query"], ["iv-follow", "Ask me a follow-up"], ["iv-score", "I'm done: score me"]],
+      expert: [["iv-start", "Start the interview"], ["check", "Check my query"], ["iv-follow", "Ask me a follow-up"], ["perf", "Discuss performance"], ["iv-score", "I'm done: score me"]],
+    },
+    talk: {
+      beginner: [["script", "Script for this problem"], ["opening", "Opening lines"], ["stuck", "What to say when stuck"], ["rewrite", "Rewrite my explanation"], ["term", "Explain a term"]],
+      intermediate: [["script", "Script for this problem"], ["rewrite", "Rewrite my explanation"], ["opening", "Opening lines"], ["stuck", "What to say when stuck"], ["score", "Score my explanation"]],
+      expert: [["rewrite", "Rewrite my explanation"], ["tradeoffs", "Trade-offs to mention"], ["script", "Script for this problem"], ["score", "Score my explanation"]],
+    },
   };
+  const chipsFor = (mode) => (CHIPS[mode] || CHIPS.coach)[lvl()];
   const CHIP_TEXT = {
     hint: "Can I get a hint?", edges: "What edge cases should I test?", "iv-start": "Let's start the mock interview.", "iv-follow": "Ask me a follow-up question.",
     "iv-score": "I'm done. How did I do?", script: "Give me a script for how to talk through this problem.", opening: "How should I open when I get this problem?",
     stuck: "What should I say if I get stuck on this one?", score: "Score my explanation so far.", rewrite: "Rewrite my last explanation so it sounds clear and confident.",
+    explain: "Explain this problem in simple words.", term: "Can you explain a SQL term?", perf: "Review my query's performance.", alt: "Challenge me to solve it another way.",
+    follow: "Give me a harder follow-up.", tradeoffs: "What trade-offs should I mention?",
   };
 
   function ensureRoot() {
@@ -432,7 +667,10 @@
           <button type="button" role="menuitem" data-c="clear" class="danger">Clear this chat</button>
         </div>
       </div>
-      <div class="coach-modes seg small" role="radiogroup" aria-label="Coach mode">${MODES.map(([k, t]) => `<button type="button" role="radio" data-mode="${k}">${t}</button>`).join("")}</div>
+      <div class="coach-bar">
+        <div class="coach-modes seg small" role="radiogroup" aria-label="Coach mode">${MODES.map(([k, t]) => `<button type="button" role="radio" data-mode="${k}">${t}</button>`).join("")}</div>
+        <label class="coach-level" title="How much explanation you get"><span>Level</span><select data-c="level">${LEVELS.map(([k, t]) => `<option value="${k}">${t}</option>`).join("")}</select></label>
+      </div>
       <div class="coach-log" aria-live="polite" aria-relevant="additions"></div>
       <div class="coach-chips"></div>
       <form class="coach-form" autocomplete="off">
@@ -478,6 +716,7 @@
     const b = cur && document.querySelector(`[data-coach="${CSS.escape(cur.id)}"]`);
     if (b) b.focus();
   }
+  const LEVEL_ACTS = [["level:beginner", "I'm new to SQL"], ["level:intermediate", "I know the basics"], ["level:expert", "I'm interview-ready: push me"]];
   function welcome() {
     const ai = aiState();
     const lines = [
@@ -486,24 +725,57 @@
       "- **Interviewer:** a mock interview: clarifying questions, pushback, follow-ups and a score.",
       "- **Talk track:** how to say each step out loud.",
       "",
-      "Write your query in **Try it** (or paste it here) and press **Check my query**: I run it on real PostgreSQL against the reference solution and generated edge cases.",
+      "Write your query in **Try it** (or paste it here) and press **Check my query**: I run it on real PostgreSQL against the reference solution and generated edge cases, and show you step by step how your query ran.",
       ai === "none" ? "\n_Your browser can't run the AI model (no WebGPU), so I'm the built-in offline coach. Voice still works._" : "",
     ];
-    addMsg({ r: "assistant", t: lines.join("\n"), local: true }, false);
+    if (!level) lines.push("\n**How much SQL do you know?** I'll adjust how I explain things (change it any time with **Level** at the top).");
+    addMsg({ r: "assistant", t: lines.join("\n"), local: true, acts: level ? null : LEVEL_ACTS }, false);
+  }
+  const LEVEL_INTRO = {
+    beginner: "**Beginner level.** I'll use plain words, explain every SQL term, show you what the answer should look like and how your query runs step by step. Start with **Explain the problem**.",
+    intermediate: "**Intermediate level.** Direct feedback on your approach, edge cases and interview habits.",
+    expert: "**Expert level.** I'll hold you to a senior bar: edge cases, performance and indexes, alternative approaches, follow-ups and time. Try **Solve it another way** once you're correct.",
+  };
+  function setLevel(k) {
+    if (!LEVELS.some((x) => x[0] === k)) return;
+    const changed = k !== level;
+    level = k; LS.set("sqlm.coach.level", k);
+    if (!root) return;
+    $("[data-c=level]", root).value = k;
+    renderChips();
+    root.querySelectorAll('[data-act^="level:"]').forEach((b) => { b.disabled = true; b.classList.toggle("on", b.dataset.act === "level:" + k); });
+    if (changed || !room.msgs.some((m) => m.lvl)) addMsg({ r: "assistant", t: LEVEL_INTRO[k], local: true, lvl: k }, false);
   }
   function renderModes() {
     root.querySelectorAll("[data-mode]").forEach((b) => { const on = b.dataset.mode === room.mode; b.classList.toggle("on", on); b.setAttribute("aria-checked", String(on)); b.tabIndex = on ? 0 : -1; });
   }
   function renderChips() {
-    $(".coach-chips", root).innerHTML = (CHIPS[room.mode] || CHIPS.coach).map(([k, t]) => `<button type="button" class="cchip" data-chip="${k}">${t}</button>`).join("");
+    $(".coach-chips", root).innerHTML = chipsFor(room.mode).map(([k, t]) => `<button type="button" class="cchip${k === "check" ? " main" : ""}" data-chip="${k}">${t}</button>`).join("");
+    const sel = $("[data-c=level]", root); if (sel) sel.value = lvl();
   }
   function msgHTML(m, i) {
-    if (m.r === "check") return `<div class="cm cm-check ${m.check && m.check.ok ? "ok" : "bad"}" data-i="${i}">${checkCardHTML(m)}</div>`;
+    if (m.r === "check") return `<div class="cm cm-check ${m.check && m.check.ok ? "ok" : "bad"}" data-i="${i}">${checkCardHTML(m, i)}</div>`;
     const who = m.r === "user" ? "You" : m.offline ? "Offline coach" : m.r === "assistant" ? "Coach" : "";
-    return `<div class="cm cm-${m.r}${m.offline ? " off" : ""}" data-i="${i}"><div class="cm-who">${who}${m.via === "voice" ? ' <span class="cm-via" title="Spoken">🎙</span>' : ""}</div><div class="cm-body">${m.r === "user" ? mdToHTML(m.t) : mdToHTML(m.t)}</div></div>`;
+    const tbls = (m.tables || []).map((t) => tblHTML(t, { title: esc(t.title || "") })).join("");
+    const acts = m.acts ? `<div class="cm-acts">${m.acts.map(([k, t]) => { const on = k === "level:" + level; return `<button type="button" class="btn small${on ? " on" : ""}" data-act="${esc(k)}"${/^level:/.test(k) && level ? " disabled" : ""}>${esc(t)}</button>`; }).join("")}</div>` : "";
+    return `<div class="cm cm-${m.r}${m.offline ? " off" : ""}" data-i="${i}"><div class="cm-who">${who}${m.via === "voice" ? ' <span class="cm-via" title="Spoken">🎙</span>' : ""}</div><div class="cm-body">${mdToHTML(m.t)}</div>${tbls}${acts}</div>`;
   }
-  function checkCardHTML(m) {
-    const c = m.check || {};
+  const rkey = (row) => row.map((v) => (window.SQLM_LAB && SQLM_LAB.norm ? SQLM_LAB.norm(v) : String(v))).join(" | ");
+  // a small result table; rows whose key is in opt.marks get opt.markCls (multiset aware)
+  function tblHTML(t, opt = {}) {
+    if (!t || !t.cols) return "";
+    const left = new Map();
+    (opt.marks || []).forEach((k) => left.set(k, (left.get(k) || 0) + 1));
+    const body = t.rows.length ? t.rows.map((r) => {
+      const k = rkey(r); let c = "";
+      if (left.get(k)) { left.set(k, left.get(k) - 1); c = ` class="${opt.markCls}"`; }
+      return `<tr${c}>${r.map((v) => `<td>${v === null ? '<span class="nul">NULL</span>' : esc(v)}</td>`).join("")}</tr>`;
+    }).join("") : `<tr><td colspan="${t.cols.length || 1}" class="muted">(no rows)</td></tr>`;
+    return `<figure class="cm-tbl">${opt.title ? `<figcaption>${opt.title}</figcaption>` : ""}<div class="tw" tabindex="0"><table><thead><tr>${t.cols.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>${t.more ? `<div class="muted">+ ${t.more} more row(s)</div>` : ""}</figure>`;
+  }
+  const inlineMD = (x) => mdToHTML(x).replace(/^<p>|<\/p>$/g, "");
+  function checkCardHTML(m, i) {
+    const c = m.check || {}, lv = lvl(), deep = lv === "expert" || m.showPerf;
     const bad = (c.variants || []).filter((v) => !v.ok);
     const head = c.error ? `✗ Query error` : !c.ran ? "Not run" : c.ok ? `✓ Correct · ${c.variants.length}/${c.variants.length} edge cases` : c.base && c.base.ok ? `◐ Sample OK · ${c.variants.length - bad.length}/${c.variants.length} edge cases` : "✗ Wrong result on the sample data";
     const rows = [];
@@ -512,9 +784,25 @@
     if (c.base && c.base.missingN) rows.push(`Missing rows: ${c.base.missing.map((x) => `<code>(${esc(x)})</code>`).join(" ")}${c.base.missingN > c.base.missing.length ? " …" : ""}`);
     if (c.base && c.base.extraN) rows.push(`Extra/wrong rows: ${c.base.extra.map((x) => `<code>(${esc(x)})</code>`).join(" ")}${c.base.extraN > c.base.extra.length ? " …" : ""}`);
     if (c.variants && c.variants.length) rows.push(`<details><summary>Edge-case data (${c.variants.length - bad.length} of ${c.variants.length} match)</summary><ul class="cvar">${c.variants.map((v) => `<li class="${v.ok ? "ok" : "bad"}">${v.ok ? "✓" : "✗"} ${esc(v.label)}${v.ok ? "" : v.err ? " (error)" : ` (${v.mineRows} vs ${v.expRows} rows)`}</li>`).join("")}</ul>${c.confidence !== "high" ? '<div class="muted">Generated data may include cases the problem\'s constraints rule out.</div>' : ""}</details>`);
-    (c.lint || []).forEach((l) => rows.push(`⚠ ${mdToHTML(l.msg).replace(/^<p>|<\/p>$/g, "")}`));
+    (c.lint || []).forEach((l) => rows.push(`⚠ ${inlineMD(l.msg)}`));
+    // your result vs the expected one, with the differing rows highlighted
+    if (c.base && c.base.mine && c.base.expect) {
+      const bad = !c.base.ok;
+      rows.push(`<details class="cc-res"${bad ? " open" : ""}><summary>${bad ? "Your result vs expected (sample data)" : "Your result (matches the expected one)"}</summary><div class="cc-tbls">${tblHTML(c.base.mine, { title: "Yours", marks: c.base.extra, markCls: "x" })}${bad ? tblHTML(c.base.expect, { title: "Expected", marks: c.base.missing, markCls: "m" }) : ""}</div>${bad && (c.base.extraN || c.base.missingN) ? '<div class="cc-legend muted"><span class="lg x">extra or wrong in yours</span><span class="lg m">missing from yours</span></div>' : ""}</details>`);
+    }
+    // the first edge case that breaks it: the data, the expected and the actual output
+    if (c.example) {
+      const ex = c.example;
+      rows.push(`<details class="cc-ex"${c.base && c.base.ok ? " open" : ""}><summary>Edge case that breaks it: ${esc(ex.label)}</summary>${ex.data ? tblHTML(ex.data, { title: `Test data: ${esc(ex.data.name)}` }) : ""}<div class="cc-tbls">${ex.mine ? tblHTML(ex.mine, { title: "Yours" }) : `<div class="cc-err">Your query errors here: ${esc(ex.err || "")}</div>`}${tblHTML(ex.expect, { title: "Expected" })}</div></details>`);
+    }
+    // what each step did on the sample data
+    if (c.trace && c.trace.length) {
+      rows.push(`<details class="cc-trace"${lv === "beginner" && c.base && !c.ok ? " open" : ""}><summary>How your query ran, step by step</summary><ol>${c.trace.map((t) => `<li><b>${esc((t.sec && t.sec !== "Input" ? t.sec + " › " : "") + t.title)}</b>${t.note ? ": " + esc(t.note) : ""}${lv === "beginner" && t.explain ? `<div class="muted">${esc(t.explain)}</div>` : ""}</li>`).join("")}</ol>${window.SQLM_STEPS && SEEDS[m.pid || (cur && cur.id)] ? `<button type="button" class="btn small" data-steps="${i}">▶ Step through it visually</button>` : ""}</details>`);
+    }
+    if (deep && c.perf && c.perf.length) c.perf.forEach((x) => rows.push(`⚡ ${inlineMD(x.msg)}`));
+    if (deep && (c.plan || (c.indexes && c.indexes.length))) rows.push(`<details class="cc-plan"${m.showPerf ? " open" : ""}><summary>Query plan & index ideas</summary>${c.indexes && c.indexes.length ? `<ul>${c.indexes.map((x) => `<li><code>${esc(x.sql)}</code> <span class="muted">${esc(x.why)}</span></li>`).join("")}</ul>` : ""}${c.plan ? `<pre class="cc-planpre" tabindex="0">${esc(c.plan)}</pre><div class="muted">From EXPLAIN on the tiny sample data: read it for the shape (joins, sorts, SubPlans), not the choices, which change on big tables.</div>` : ""}</details>`);
     if (c.shim && c.shim.length) rows.push(`<span class="muted">Ran on PostgreSQL after translating: ${esc(c.shim.join(", "))}.</span>`);
-    return `<div class="cm-who">Query check${c.ms ? ` <span class="muted">· ${c.ms} ms</span>` : ""}</div><div class="cc-head">${head}</div>${rows.map((r) => `<div class="cc-row">${r}</div>`).join("")}<details class="cc-sql"><summary>Query checked</summary><pre class="sql">${hl(m.sql || "")}</pre></details>`;
+    return `<div class="cm-who">Query check${m.n ? ` <span class="muted">· attempt ${m.n}</span>` : ""}${c.ms ? ` <span class="muted">· ${c.ms} ms</span>` : ""}</div><div class="cc-head">${head}</div>${rows.map((r) => `<div class="cc-row">${r}</div>`).join("")}<details class="cc-sql"><summary>Query checked</summary><pre class="sql" tabindex="0">${hl(m.sql || "")}</pre></details>`;
   }
   function renderLog() {
     const log = $(".coach-log", root);
@@ -575,21 +863,40 @@
   /* ---------------- sending ---------------- */
   async function send(text, opts = {}) {
     if (busy || !cur) return;
-    const intent = opts.intent || null;
+    let intent = opts.intent || null;
     text = (text || "").trim();
     if (intent === "solution") return showSolution();
     let sql = opts.sql || (text ? extractSQL(text) : "");
-    if (intent === "check" && !sql) {
+    if ((intent === "check" || intent === "perf") && !sql) {
       sql = (LS.get("sqlm.try." + cur.id, "") || "").trim();
-      if (!sql) { addMsg({ r: "assistant", t: "There's no query to check yet. Write it in the **Try it** tab (or paste the SQL here), then press **Check my query** again.", local: true }, false); return; }
+      if (!sql && intent === "perf") { const lc = lastCheckMsg(); if (lc) sql = lc.sql; }
+      if (!sql) { addMsg({ r: "assistant", t: `There's no query to ${intent === "perf" ? "review" : "check"} yet. Write it in the **Try it** tab (or paste the SQL here), then press **${intent === "perf" ? "Performance review" : "Check my query"}** again.`, local: true }, false); return; }
     }
     if (!text && !intent) return;
-    if (!intent || intent !== "check" || text) {
-      addMsg({ r: "user", t: text || CHIP_TEXT[intent] || "Check my query.", via: opts.via || "text", intent });
-    } else addMsg({ r: "user", t: "Check my query.", intent });
+    // a question about a term ("what's a CTE?") outside the interview
+    if (!intent && room.mode !== "interviewer" && !sql && isTermQ(text)) intent = "term";
+    addMsg({ r: "user", t: text || CHIP_TEXT[intent] || "Check my query.", via: opts.via || "text", intent });
+    // "explain a term" with nothing specific: offer the common ones as buttons (no model needed)
+    if (intent === "term" && !termsIn(text).length) {
+      addMsg({ r: "assistant", t: offlineTerm(cur, ""), local: true, acts: TERM_ACTS.map((k) => ["term:" + k, gloss(k).n]) });
+      return;
+    }
     busy = true; setBusy(true);
     try {
       let check = null;
+      const ctx = {};
+      if (intent === "explain") {
+        try { ctx.exp = await AI().check({ op: "expected", seed: SEEDS[cur.id], refs: refsPG(cur) }); } catch (e) { ctx.exp = null; }
+        const r = ctx.exp && ctx.exp.result;
+        if (r) {
+          ctx.tables = [{ title: "Expected output on the sample data", ...r }];
+          ctx.extra = `EXPECTED OUTPUT on the sample data (${r.cols.join(", ")}):\n${r.rows.map((x) => "(" + x.join(", ") + ")").join("\n")}${r.more ? `\n(+${r.more} more)` : ""}\nTABLES IN FULL:\n${schemaText(cur, 8)}`;
+        }
+      }
+      if (intent === "term") {
+        const g = termsIn(text).slice(0, 3);
+        if (g.length) ctx.extra = "DEFINITIONS (ground your answer in these):\n" + g.map((x) => `${x.n}: ${x.d} Example: ${x.x} Tip: ${x.t}`).join("\n");
+      }
       if (sql) {
         const seed = SEEDS[cur.id];
         const el = addMsg({ r: "assistant", t: "Running your query on PostgreSQL with the sample data and edge cases…", local: true }, false);
@@ -597,18 +904,32 @@
           check = await AI().check({ id: cur.id, sql, refs: refsPG(cur), seed, task: cur.task });
         } catch (e) { check = { ran: false, error: "The checker couldn't start: " + e.message, lint: [], facts: "" }; }
         el.remove(); room.msgs.pop();
-        addMsg({ r: "check", sql, check: slimCheck(check), facts: check.facts || "" });
+        const n = room.msgs.filter((x) => x.r === "check").length + 1;
+        addMsg({ r: "check", sql, check: slimCheck(check), facts: check.facts || "", perfFacts: check.perfFacts || "", n, pid: cur.id, showPerf: intent === "perf" || undefined });
+        const cn = challengeNote(room, check, sql);
+        if (cn) addMsg({ r: "assistant", t: cn, local: true });
       }
-      await reply(text, intent, check);
+      await reply(text, intent, check, ctx);
     } finally { busy = false; setBusy(false); }
   }
-  const slimCheck = (c) => ({ ran: c.ran, ok: c.ok, error: c.error, errorHelp: c.errorHelp, timeout: c.timeout, colsNote: c.colsNote, base: c.base ? { ok: c.base.ok, mineRows: c.base.mineRows, expRows: c.base.expRows, missing: c.base.missing, missingN: c.base.missingN, extra: c.base.extra, extraN: c.base.extraN } : null, variants: c.variants, lint: c.lint, shim: c.shim, confidence: c.confidence, ms: c.ms, note: c.note });
+  const slimCheck = (c) => ({
+    ran: c.ran, ok: c.ok, error: c.error, errorHelp: c.errorHelp, timeout: c.timeout, colsNote: c.colsNote,
+    base: c.base ? { ok: c.base.ok, mineRows: c.base.mineRows, expRows: c.base.expRows, missing: c.base.missing, missingN: c.base.missingN, extra: c.base.extra, extraN: c.base.extraN, mine: c.base.mine, expect: c.base.expect } : null,
+    variants: c.variants, lint: c.lint, shim: c.shim, confidence: c.confidence, ms: c.ms, note: c.note,
+    example: c.example, trace: c.trace, plan: c.plan, perf: c.perf, indexes: c.indexes, tech: c.tech, ranSql: c.ranSql,
+  });
 
-  async function reply(text, intent, check) {
+  async function reply(text, intent, check, ctx = {}) {
     // hints escalate one level per request
     let aiIntent = intent;
-    if (intent === "hint") { room.hint = (room.hint || 0) + 1; aiIntent = "hint" + Math.min(room.hint, 3); }
+    if (intent === "iv-start") room.ivStart = Date.now();
     if (!intent && room.mode === "coach" && text) aiIntent = "approach";
+    // deterministic tools: the coach decides, the model (if any) only presents it
+    if (intent === "alt") {
+      const t = offlineAlt(cur, room);
+      if (aiState() !== "ready") { addMsg({ r: "assistant", t, local: true }); return speak(t); }
+      ctx.extra = (ctx.extra ? ctx.extra + "\n" : "") + "CHALLENGE (present this; don't change it):\n" + t;
+    }
     const st = aiState();
     if (st !== "ready" && st !== "loading" && st !== "none" && !offlineChosen && !askedDownload) {
       askedDownload = true;
@@ -620,17 +941,26 @@
       try { await loadPromise; } catch (e) { /* falls back below */ }
       el.remove(); room.msgs.pop();
     }
-    if (aiState() === "ready") return aiReply(aiIntent);
+    if (aiState() === "ready") {
+      if (intent === "hint") {
+        room.hint = (room.hint || 0) + 1;
+        aiIntent = "hint" + Math.min(room.hint, 4);
+        if (room.hint >= 4) {
+          const sk = CK() && CK().skeleton(refSQL(cur, dialectOf(cur)));
+          if (sk) ctx.extra = (ctx.extra ? ctx.extra + "\n" : "") + "SKELETON:\n" + sk; else aiIntent = "hint3";
+        }
+      }
+      return aiReply(aiIntent, ctx);
+    }
     // offline
-    if (intent === "hint") room.hint = Math.max(0, room.hint - 1); // offlineHint increments itself
-    const t = offlineReply(cur, room, text, intent, check);
-    addMsg({ r: "assistant", t, offline: true });
+    const t = offlineReply(cur, room, text, intent, check, ctx);
+    addMsg({ r: "assistant", t, offline: true, tables: ctx.tables });
     speak(t);
   }
   let streaming = false;
-  async function aiReply(intent) {
-    const msgs = buildMessages(cur, room, intent); // before the empty reply bubble exists
-    const m = { r: "assistant", t: "" };
+  async function aiReply(intent, ctx = {}) {
+    const msgs = buildMessages(cur, room, intent, ctx.extra); // before the empty reply bubble exists
+    const m = { r: "assistant", t: "", tables: ctx.tables };
     const el = addMsg(m, false);
     updateMsgEl(el, m);
     streaming = true; setBusy(true);
@@ -640,7 +970,8 @@
       const final = await eng.chat(msgs, { onToken: (t) => { m.t = t; if (!raf) raf = requestAnimationFrame(() => { raf = 0; updateMsgEl(el, m); }); } });
       m.t = final || m.t || "(no reply)";
     } catch (e) {
-      m.t = (m.t ? m.t + "\n\n" : "") + `_The model stopped: ${e.message}. Switching to the offline coach for this reply._\n\n` + offlineReply(cur, room, lastUserText(), intent && intent.replace(/\d$/, ""), lastCheck());
+      if (/^hint/.test(intent || "")) room.hint = Math.max(0, (room.hint || 1) - 1); // offlineHint counts it again
+      m.t = (m.t ? m.t + "\n\n" : "") + `_The model stopped: ${e.message}. Switching to the offline coach for this reply._\n\n` + offlineReply(cur, room, lastUserText(), intent && intent.replace(/\d$/, ""), lastCheck(), ctx);
       m.offline = true;
       updateStatus();
     } finally {
@@ -652,7 +983,8 @@
     }
   }
   const lastUserText = () => { for (let i = room.msgs.length - 1; i >= 0; i--) if (room.msgs[i].r === "user") return room.msgs[i].t; return ""; };
-  const lastCheck = () => { for (let i = room.msgs.length - 1; i >= 0; i--) if (room.msgs[i].r === "check") return room.msgs[i].check; return null; };
+  const lastCheckMsg = () => { for (let i = room.msgs.length - 1; i >= 0; i--) if (room.msgs[i].r === "check") return room.msgs[i]; return null; };
+  const lastCheck = () => { const m = lastCheckMsg(); return m ? m.check : null; };
 
   async function showSolution() {
     if (practiceLocked(cur) && !(await confirmDialog("Practice mode is on", "This shows the full solution. Try a hint first, or show it anyway?", "Show solution", "Give me a hint"))) return send("", { intent: "hint" });
@@ -730,11 +1062,11 @@
   }
 
   /* ---------------- dialogs (download pop-ups) ---------------- */
-  function dialog(html, { label }) {
+  function dialog(html, { label, wide }) {
     const prev = document.activeElement;
     const wrap = document.createElement("div");
     wrap.className = "cdlg-wrap";
-    wrap.innerHTML = `<div class="cdlg" role="dialog" aria-modal="true" aria-label="${esc(label)}">${html}</div>`;
+    wrap.innerHTML = `<div class="cdlg${wide ? " wide" : ""}" role="dialog" aria-modal="true" aria-label="${esc(label)}">${html}</div>`;
     document.body.appendChild(wrap);
     const d = wrap.firstElementChild;
     const focusables = () => [...d.querySelectorAll("button:not([disabled]), input:not([disabled]), a[href]")];
@@ -863,6 +1195,14 @@
       });
     });
   }
+  // the step-through visualizer, on the learner's own query
+  function stepsDialog(sql) {
+    const D = dialog(`<h3>Your query, step by step</h3><p class="cdlg-sub">Run on the sample data, in the order PostgreSQL runs it. Use the chips or ◀ ▶ to move between steps.</p><div class="cdlg-steps"></div><div class="cdlg-act"><button type="button" class="btn" data-primary data-a="x">Close</button></div>`, { label: "Your query step by step", wide: true });
+    const host = D.el.querySelector(".cdlg-steps");
+    try { window.SQLM_STEPS.mount(host, cur, sql, SEEDS[cur.id]); } catch (e) { host.innerHTML = `<div class="lab-err">${esc(e.message || e)}</div>`; }
+    D.el.addEventListener("cancel", () => D.close());
+    D.el.addEventListener("click", (e) => { if (e.target.closest('[data-a="x"]')) D.close(); });
+  }
   async function roomsDialog() {
     const rooms = (await allRooms()).filter((r) => r.msgs && r.msgs.some((m) => m.r === "user")).sort((a, b) => b.updated - a.updated);
     const BY = (APP().BY_ID) || {};
@@ -965,6 +1305,15 @@
         if (k === "rewrite" && !lastUserText()) { ta.value = "Here's how I'd explain it: "; ta.focus(); return; }
         return send("", { intent: k });
       }
+      const act = e.target.closest("[data-act]");
+      if (act) {
+        const k = act.dataset.act;
+        if (k.startsWith("level:")) return setLevel(k.slice(6));
+        if (k.startsWith("term:")) { const g = gloss(k.slice(5)); if (g) send(`What is ${g.n}?`); return; }
+        return;
+      }
+      const stp = e.target.closest("[data-steps]");
+      if (stp) { const m = room.msgs[+stp.dataset.steps]; if (m) stepsDialog((m.check && m.check.ranSql) || m.sql); return; }
       const cm = e.target.closest("[data-cm]");
       if (cm) {
         const code = cm.closest(".cm-code").querySelector("pre").textContent;
@@ -973,7 +1322,7 @@
         if (cm.dataset.cm === "check") send("Check this query:\n```sql\n" + code + "\n```", { sql: code });
         return;
       }
-      if (!c || c.matches("input")) return;
+      if (!c || c.matches("input, select")) return;
       const k = c.dataset.c;
       if (k === "close") return close();
       if (k === "mic") return; // handled by its own pointer/click listeners
@@ -990,6 +1339,7 @@
       const k = e.target.dataset.c;
       if (k === "speak") { speakOn = e.target.checked; LS.set("sqlm.coach.speak", speakOn ? "1" : "0"); if (!speakOn) try { speechSynthesis.cancel(); } catch (x) { /* none */ } }
       if (k === "autosend") { autoSend = e.target.checked; LS.set("sqlm.coach.autosend", autoSend ? "1" : "0"); }
+      if (k === "level") setLevel(e.target.value);
     });
   }
   function setMode(k) {
@@ -1006,6 +1356,6 @@
   window.SQLM_COACH = {
     open, close, count: (id) => counts[id] || 0,
     // for tests
-    _: { extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, room: () => room },
+    _: { extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, offlineHint, offlineExplain, offlineTerm, offlinePerf, offlineAlt, termsIn, isTermQ, pickChallenge, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, setLevel, level: () => lvl(), room: () => room },
   };
 })();
