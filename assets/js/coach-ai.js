@@ -72,7 +72,7 @@
         return engine;
       })();
       try { return await loading; }
-      catch (e) { loadedId = null; throw friendlyLLMError(e); }
+      catch (e) { await llm.reset(); throw friendlyLLMError(e); }
       finally { loading = null; }
     },
     // stream a reply; onToken(fullTextSoFar). Returns the final text.
@@ -84,11 +84,21 @@
         ...(thinking ? { extra_body: { enable_thinking: false } } : {}),
       });
       let text = "";
-      for await (const ch of stream) {
-        const d = ch.choices && ch.choices[0] && ch.choices[0].delta && ch.choices[0].delta.content;
-        if (d) { text += d; if (onToken) onToken(cleanReply(text)); }
+      try {
+        for await (const ch of stream) {
+          const d = ch.choices && ch.choices[0] && ch.choices[0].delta && ch.choices[0].delta.content;
+          if (d) { text += d; if (onToken) onToken(cleanReply(text)); }
+        }
+      } catch (e) {
+        // a lost GPU device kills the engine: drop it so the next message offers a reload
+        if (/device (was )?lost|Instance dropped|Instance reference|GPUDevice/i.test((e && e.message) || "")) await this.reset();
+        throw friendlyLLMError(e);
       }
       return cleanReply(text);
+    },
+    async reset() {
+      try { worker && worker.terminate(); } catch (e) { /* gone */ }
+      worker = null; engine = null; loadedId = null;
     },
     stop() { try { engine && engine.interruptGenerate(); } catch (e) { /* not generating */ } },
     async unload() { try { engine && await engine.unload(); } catch (e) { /* gone */ } loadedId = null; },
@@ -105,7 +115,7 @@
   function friendlyLLMError(e) {
     const m = (e && e.message) || String(e);
     if (/out of memory|OOM|allocate|Buffer size|maxBufferSize|too large/i.test(m)) return new Error("Your GPU ran out of memory for this model. Pick a smaller one (Fast or Tiny) in the model menu.");
-    if (/device (was )?lost|DXGI|GPU device/i.test(m)) return new Error("The GPU reset while loading (often memory pressure). Close other GPU-heavy tabs and try again, or choose a smaller model.");
+    if (/device (was )?lost|DXGI|GPU device|Instance dropped|Instance reference/i.test(m)) return new Error("The GPU reset (often memory pressure). Close other GPU-heavy tabs, then press the model button to reload it, or choose a smaller model.");
     if (/fetch|network|Failed to fetch|NetworkError|QuotaExceeded|quota/i.test(m)) return new Error(/quota/i.test(m) ? "Not enough browser storage for the model. Free some disk space or remove another downloaded model." : "The download was interrupted. Check your connection and press Download again: finished parts are kept.");
     return new Error(m);
   }

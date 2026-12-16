@@ -642,6 +642,7 @@
     } catch (e) {
       m.t = (m.t ? m.t + "\n\n" : "") + `_The model stopped: ${e.message}. Switching to the offline coach for this reply._\n\n` + offlineReply(cur, room, lastUserText(), intent && intent.replace(/\d$/, ""), lastCheck());
       m.offline = true;
+      updateStatus();
     } finally {
       streaming = false;
       cancelAnimationFrame(raf);
