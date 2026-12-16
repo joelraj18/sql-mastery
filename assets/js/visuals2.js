@@ -56,7 +56,7 @@
           <div class="viz-grid" style="grid-template-columns: minmax(130px,.6fr) minmax(130px,.6fr) 40px minmax(240px,1.2fr)">
             ${src(A, 0)}${src(B, 1)}
             <div class="arrow">→</div>
-            <div class="vt-wrap"><div class="vt-caption">${esc(op)} → ${n} row${n === 1 ? "" : "s"}</div><table class="vt"><thead><tr><th>from</th><th>name</th><th></th></tr></thead><tbody>${
+            <div class="vt-wrap"><div class="vt-caption">${esc(op)} → ${n} row${n === 1 ? "" : "s"}</div><table class="vt"><thead><tr><th>from</th><th>name</th><th><span class="sr-only">kept or why not</span></th></tr></thead><tbody>${
               rows.map((r) => `<tr class="${r.keep ? "" : "gone"}"><td class="${r.s ? "g2" : "g1"}">query ${r.s + 1}</td><td>${esc(r.v)}</td><td class="why-cell">${r.keep ? '<span class="vmark ok">kept</span>' : `<span class="vmark">${esc(r.why)}</span>`}</td></tr>`).join("")
             }</tbody></table></div>
           </div>
@@ -156,7 +156,7 @@
           <div class="viz-controls">${seg("view", [["freq", "Frequency table"], ["raw", "Raw values"], ["mode", "Mode"]], view)}
             ${view === "raw" ? seg("sd", [["postgres", "PostgreSQL"], ["sqlserver", "SQL Server"], ["mysql", "MySQL"]], sd, "small") : ""}</div>
           <div class="viz-grid" style="grid-template-columns: minmax(330px,1fr) minmax(280px,1.2fr)">
-            <div class="vt-wrap"><div class="vt-caption">search_frequency</div><table class="vt"><thead><tr><th>searches</th><th>num_users</th><th>cum_to</th><th>positions</th><th></th></tr></thead><tbody>${
+            <div class="vt-wrap"><div class="vt-caption">search_frequency</div><table class="vt"><thead><tr><th>searches</th><th>num_users</th><th>cum_to</th><th>positions</th><th><span class="sr-only">note</span></th></tr></thead><tbody>${
               rows.map((r) => `<tr class="${view === "mode" ? (modes.includes(r.v) ? "hl" : "") : r.mid ? "hl" : ""}"><td class="g${(r.i % 5) + 1}"><b>${r.v}</b></td><td><span class="vstep"><button data-f="${r.i}:-1" ${r.f ? "" : "disabled"}>−</button><b>${r.f}</b><button data-f="${r.i}:1" ${r.f < 6 ? "" : "disabled"}>+</button></span></td><td>${r.to}</td><td class="dimcell">${r.f ? (r.from === r.to ? r.from : `${r.from}–${r.to}`) : "—"}</td><td>${
                 view === "mode" ? (modes.includes(r.v) ? '<span class="vmark ok">most common</span>' : "") : r.mid ? '<span class="vmark ok">middle</span>' : ""}</td></tr>`).join("")
             }</tbody></table></div>

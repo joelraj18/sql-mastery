@@ -202,7 +202,7 @@
         const over = part ? "PARTITION BY dept ORDER BY salary DESC" : "ORDER BY salary DESC";
         el.innerHTML = `
           <div class="viz-controls">
-            <span class="mini-label">Top N</span><input type="range" min="1" max="5" value="${topN}" data-r="n"><b>${topN}</b>
+            <span class="mini-label">Top N</span><input type="range" aria-label="Top N" min="1" max="5" value="${topN}" data-r="n"><b>${topN}</b>
             <label class="toggle"><input type="checkbox" data-p ${part ? "checked" : ""}> PARTITION BY dept</label>
             <button class="btn small" data-shuffle>Random salaries</button>
           </div>
@@ -259,7 +259,7 @@
         const rows = vals.map((v, i) => { const [c, s, av] = agg(i); return ["d" + (i + 1), v, c, s, av]; });
         el.innerHTML = `
           <div class="viz-controls">${seg("frame", Object.keys(F).map((k) => [k, k === "r2" ? "2 PRECEDING" : k === "run" ? "UNBOUNDED PRECEDING" : k === "c1" ? "1 PREC + 1 FOLL" : k === "r6" ? "6 PRECEDING" : "OVER ()"]), fk)}</div>
-          <div class="viz-controls"><span class="mini-label">Current row</span><input type="range" min="0" max="${vals.length - 1}" value="${cur}" data-r="cur"><b>d${cur + 1}</b></div>
+          <div class="viz-controls"><span class="mini-label">Current row</span><input type="range" aria-label="Current row" min="0" max="${vals.length - 1}" value="${cur}" data-r="cur"><b>d${cur + 1}</b></div>
           <div class="viz-grid" style="grid-template-columns: minmax(280px, 1.4fr) minmax(240px, 1fr)">
             <div>
               <svg class="bars" viewBox="0 0 ${W} ${H}">${frameRect}${bars}</svg>

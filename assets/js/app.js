@@ -57,7 +57,7 @@
   const KEY = "sqlm.state";
   const state = Object.assign(
     { done: {}, star: {}, notes: {}, practice: false },
-    JSON.parse(localStorage.getItem(KEY) || "{}")
+    (() => { try { return JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch (e) { return {}; } })()
   );
   const save = () => localStorage.setItem(KEY, JSON.stringify(state));
 
@@ -157,8 +157,9 @@
   const views = ["roadmap", "patterns", "visuals", "review", "group"];
   // first load: jump (layout is still settling); later navigation: smooth
   let firstRoute = true;
+  const smooth = () => (matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth");
   function scrollToEl(el) {
-    if (!firstRoute) { el.scrollIntoView({ behavior: "smooth", block: "start" }); return; }
+    if (!firstRoute) { el.scrollIntoView({ behavior: smooth(), block: "start" }); return; }
     el.scrollIntoView({ block: "start" });
     setTimeout(() => el.scrollIntoView({ block: "start" }), 350);
   }
@@ -248,7 +249,7 @@
     $$("[data-weeklink]", el).forEach((a) => a.addEventListener("click", (e) => {
       e.preventDefault();
       const t = document.getElementById("wk-" + a.dataset.weeklink);
-      if (t) t.scrollIntoView({ behavior: "smooth" });
+      if (t) t.scrollIntoView({ behavior: smooth() });
     }));
   }
 
@@ -303,7 +304,7 @@
     const viz = (p.vizAll || []).map((id) => `<a class="rchip viz" href="#visuals/${id}">◐ ${esc(VIZ_BY_ID[id].title)}</a>`).join("");
     const linkText = p.platform === "Custom" ? "Open db-fiddle ↗" : `Open on ${p.platform} ↗`;
     const tab = opts.tab || ui.ptab[p.id] || "solution";
-    const tabs = PTABS.map(([k, t]) => `<button class="${k === tab ? "on" : ""}" data-ptab="${k}" data-pid="${p.id}">${t}${k === "concepts" ? ` <span class="cnt">${(p.vizAll || []).length}</span>` : ""}</button>`).join("");
+    const tabs = PTABS.map(([k, t]) => `<button role="tab" aria-selected="${k === tab}" class="${k === tab ? "on" : ""}" data-ptab="${k}" data-pid="${p.id}">${t}${k === "concepts" ? ` <span class="cnt">${(p.vizAll || []).length}</span>` : ""}</button>`).join("");
     let body;
     if (tab === "solution") body = `${dialectBar(p)}${codeBox(blocks, { locked, revealId: p.id })}
       ${p.gotchas && p.gotchas.length ? `<ul class="gotchas">${p.gotchas.map((g) => `<li>${md(g)}</li>`).join("")}</ul>` : ""}`;
@@ -319,8 +320,8 @@
       </div>
       <p class="task"><b>Task</b>${md(p.task)}</p>
       <div class="idea ${locked ? "locked" : ""}"><span class="lbl">Key idea</span><span>${md(p.idea)}</span>${locked ? `<button class="btn small reveal" data-reveal="${p.id}">Show hint</button>` : ""}</div>
-      <div class="ptabs" role="tablist">${tabs}</div>
-      <div class="ptab-body">${body}</div>
+      <div class="ptabs" role="tablist" aria-label="${esc(p.title)}">${tabs}</div>
+      <div class="ptab-body" role="tabpanel">${body}</div>
       ${pats || viz ? `<div class="related">Related: ${pats}${viz}</div>` : ""}
       ${opts.noNotes ? "" : `<div class="notes"><label for="note-${p.id}">My notes</label>
         <textarea id="note-${p.id}" data-note="${p.id}" placeholder="Your own approach, mistakes you made, things to remember…">${esc(state.notes[p.id] || "")}</textarea></div>`}
@@ -336,7 +337,7 @@
       const d = dialectFor(p);
       if (kind === "viz") {
         const note = d !== "postgres" ? `Runs on real PostgreSQL in your browser, so this walk-through uses the PostgreSQL version of the solution (${DIALECTS[d]} logic is the same).` : "";
-        (window.SQLM_STEPS ? window.SQLM_STEPS.mount : LAB.mountSteps)(el, p, pgSol, seed, note);
+        window.SQLM_STEPS.mount(el, p, pgSol, seed, note);
       } else if (kind === "try") {
         LAB.mountTry(el, p, pgSol, seed, { onSolved: () => { if (!state.done[p.id]) { state.done[p.id] = Date.now(); save(); updateProgress(); toast("Nice! Marked as solved ✓"); } } });
       } else if (kind === "data") {
@@ -461,7 +462,7 @@
         const probs = ALL.filter((p) => (p.vizAll || []).includes(v.id));
         return `
         <article class="viz-card" id="${v.id}">
-          <h3>${esc(v.title)}</h3>
+          <h2>${esc(v.title)}</h2>
           <p class="blurb">${v.blurb.replace(/`([^`]+)`/g, "<code>$1</code>")}</p>
           <div class="viz-body" data-viz="${v.id}"></div>
           ${probs.length ? `<div class="used-in" style="margin-top:14px">Practice: ${probs.map((q) => `<a class="rchip" href="#p/${q.id}">${esc(q.num ? q.num + ". " + q.title : q.title)}</a>`).join("")}</div>` : ""}
@@ -586,6 +587,8 @@
     if (t.dataset.ptab) {
       ui.ptab[t.dataset.pid] = t.dataset.ptab;
       rerenderProblem(t.dataset.pid);
+      const nb = document.querySelector(`#prob-${CSS.escape(t.dataset.pid)} [data-ptab="${t.dataset.ptab}"]`);
+      if (nb && e.detail === 0) nb.focus(); // keyboard activation: keep focus on the tab
       return;
     }
     if (t.dataset.dial) { if (t.dataset.dial !== dialect) setDialect(t.dataset.dial); return; }
@@ -725,6 +728,18 @@
   };
   setTbh(); window.addEventListener("resize", setTbh);
   if (GROUP) GROUP.boot();
+  // arrow keys move between a problem's tabs
+  document.addEventListener("keydown", (e) => {
+    const tb = e.target.closest && e.target.closest('[role="tab"][data-ptab]');
+    if (!tb || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+    const all = Array.from(tb.parentElement.querySelectorAll('[role="tab"]'));
+    const i = all.indexOf(tb);
+    const j = e.key === "Home" ? 0 : e.key === "End" ? all.length - 1 : (i + (e.key === "ArrowRight" ? 1 : -1) + all.length) % all.length;
+    e.preventDefault();
+    const pid = tb.dataset.pid, k = all[j].dataset.ptab;
+    ui.ptab[pid] = k; rerenderProblem(pid);
+    const nb = document.querySelector(`#prob-${CSS.escape(pid)} [data-ptab="${k}"]`); if (nb) nb.focus();
+  });
   window.addEventListener("hashchange", route);
   route();
   updateProgress();

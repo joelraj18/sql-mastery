@@ -27,12 +27,13 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     - **Writes**: DELETE/UPDATE preview of which rows change, then a before → after diff of every table
       (so trigger side effects show up), and the trigger rejecting bad input.
 
-    *▶ Play all* runs every step in order; *↺ Replay* re-runs one. Animations are skipped when your system
-    asks for reduced motion.
+    *▶ Play all* runs every step in order; *↺ Replay* re-runs one; ← / → step through once you've clicked
+    into the visualizer. Animations are skipped when your system asks for reduced motion.
   - **Try it**: write your own query, run it on the sample data and *Check answer* against the reference.
   - **Sample data**: the example tables, plus a setup script for your dialect (paste into db-fiddle).
   - **Concepts**: the interactive concept visuals that apply to that problem.
   - Tick problems as solved, star them for review, filter by difficulty/platform/status, search (`/`).
+    The problem tabs are keyboard friendly too (← / →, Home, End).
   - **Practice mode** blurs solutions until you click *Reveal*.
   - **15-minute timer** on every problem (Week 10 is meant to be done timed).
 - **SQL dialect switcher** (top bar): *Auto* (MySQL for LeetCode, PostgreSQL for DataLemur), **MySQL**,

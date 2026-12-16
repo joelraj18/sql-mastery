@@ -1494,9 +1494,9 @@
       box.innerHTML = `
         <div class="lab-head"><span class="lab-step">Step ${i + 1} of ${stages.length}</span><b>${esc(st.title)}</b>
           <span class="lab-count"></span>
-          <span class="lab-nav"><button class="btn small ghost sx-replay" data-replay title="Play this step's animation again">↺ Replay</button><button class="btn small" data-go="-1" ${i ? "" : "disabled"}>◀ Prev</button><button class="btn small primary" data-go="1" ${i < stages.length - 1 ? "" : "disabled"}>Next ▶</button></span></div>
+          <span class="lab-nav"><button class="btn small ghost sx-replay" data-replay title="Play this step's animation again">↺ Replay</button><button class="btn small" data-go="-1" title="Previous step (←)" ${i ? "" : "disabled"}>◀ Prev</button><button class="btn small primary" data-go="1" title="Next step (→)" ${i < stages.length - 1 ? "" : "disabled"}>Next ▶</button></span></div>
         <div class="sx-body">
-          <div class="lab-sql"><pre class="sql"><code>${sqlWithFocus(st.src, st.focus)}</code></pre></div>
+          <div class="lab-sql"><pre class="sql" tabindex="0" aria-label="SQL for this step"><code>${sqlWithFocus(st.src, st.focus)}</code></pre></div>
           <div class="lab-res sx-res"><div class="lab-loading"><span class="spin"></span>${cache.size ? "Running…" : "Starting PostgreSQL in your browser (first time takes a few seconds)…"}</div></div>
         </div>
         <p class="lab-explain"></p>`;
@@ -1565,6 +1565,16 @@
         setAuto(false); token++;
         if (box._v && box.dataset.ready === "1") render(box._v); // stop on the finished view, not mid-animation
       }
+    });
+    // ← / → step through once focus is inside the visualizer
+    el.addEventListener("keydown", (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+      const n = Math.max(0, Math.min(stages.length - 1, cur + (e.key === "ArrowRight" ? 1 : -1)));
+      if (n === cur) return;
+      e.preventDefault();
+      show(n);
+      const chip = el.querySelector(`[data-st="${n}"]`); if (chip) chip.focus({ preventScroll: true });
     });
     show(cur);
   }

@@ -70,7 +70,7 @@
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
   const PKEY = "sqlm.profile";
-  const prof = Object.assign({ code: "", name: "", group: "", members: [], cloud: null }, JSON.parse(localStorage.getItem(PKEY) || "{}"));
+  const prof = Object.assign({ code: "", name: "", group: "", members: [], cloud: null }, (() => { try { return JSON.parse(localStorage.getItem(PKEY) || "{}") || {}; } catch (e) { return {}; } })());
   if (!validCode(prof.code)) prof.code = newCode();
   prof.id = idOf(prof.code);
   const cfg = window.SQLM_CONFIG || {};
@@ -170,7 +170,7 @@
   async function cloudGroup() {
     if (!cloudCfg() || !prof.group) { sync.cloudMembers = []; return; }
     const rows = await rpc("sqlm_group", { p_grp: prof.group });
-    sync.cloudMembers = (rows || []).map((r) => ({ id: r.id, name: r.name || "", bits: r.bits || "", t: Date.parse(r.updated_at) || 0, cloud: true,
+    sync.cloudMembers = (rows || []).filter((r) => r && /^[0-9A-F]{8}$/.test(r.id)).map((r) => ({ id: r.id, name: r.name || "", bits: r.bits || "", t: Date.parse(r.updated_at) || 0, cloud: true,
       seen: Date.parse(r.last_seen) || 0, page: r.page || "", last: r.last_done || "", lastAt: Date.parse(r.last_done_at) || 0 }));
     sync.lastGroup = Date.now();
   }
@@ -291,7 +291,7 @@
     const total = app().ALL.length, W = app().WEEKS, cloud = !!cloudCfg();
     const online = members.filter((m) => !m.me && isOnline(m)).length;
     return `
-        <div class="board-head"><h3>Progress board</h3><span class="muted">${members.length} ${members.length === 1 ? "person" : "people"}</span>
+        <div class="board-head"><h2>Progress board</h2><span class="muted">${members.length} ${members.length === 1 ? "person" : "people"}</span>
           ${online ? `<span class="online-pill" title="Seen in the last 2–3 minutes">● ${online} online now</span>` : ""}
           ${cloud && prof.group ? `<button class="btn small ghost" data-g="refresh" title="Also refreshes by itself every 20 seconds">↻ Refresh</button>` : ""}</div>
         ${sync.legacy ? `<p class="hint warn">Online status needs the updated database setup: run the latest <code>supabase/schema.sql</code> in the Supabase SQL editor again (your data is kept).</p>` : ""}
@@ -311,7 +311,7 @@
     const byId = Object.fromEntries(app().ALL.map((p) => [p.id, p]));
     const since = Date.now() - 14 * 86400 * 1000;
     const rows = members.filter((m) => m.last && byId[m.last] && m.lastAt > since).sort((a, b) => b.lastAt - a.lastAt).slice(0, 8);
-    return `<h3>Recent activity</h3>
+    return `<h2>Recent activity</h2>
       ${rows.length ? rows.map((m) => `<div class="feed-row">${avatar(m, 24)}
         <span><b>${m.me ? "You" : esc(m.name || "Anonymous")}</b> solved <a href="#p/${m.last}">${esc(byId[m.last].title)}</a> <span class="muted">W${byId[m.last].week}</span></span>
         <span class="muted">${ago(m.lastAt)}</span></div>`).join("")
@@ -347,7 +347,7 @@
           <p class="hint">Solved <b>${Object.keys(app().state.done).length}/${total}</b>. Your link holds your ID, name and which problems you solved (no notes).</p>
         </section>
         <section class="card">
-          <h3>Join or add people</h3>
+          <h2>Join or add people</h2>
           ${cloud ? `<label class="field"><span>Group name (everyone who uses the same name sees each other)</span>
             <div class="code-row"><input id="grp-name" maxlength="40" placeholder="e.g. sql-squad-2026" value="${esc(prof.group)}"><button class="btn primary small" data-g="join-group">Join</button></div></label>
             <div id="sync-status" class="sync"></div>` : ""}
