@@ -9,10 +9,26 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
   Each problem has the task, the key idea, a full solution (plus alternative solutions), common traps,
   links to related patterns/visualizations, and a personal notes box. Every problem has tabs:
   - **Solution** in the dialect you picked.
-  - **▶ Visualize**: runs the solution step by step on the problem's sample data (input tables → each CTE →
-    FROM/JOIN → WHERE with dropped rows struck out → GROUP BY as colour bands, HAVING → result; before/after for
-    UPDATE/DELETE, error demo for triggers). It runs real PostgreSQL in your browser
-    ([PGlite](https://pglite.dev), loaded from jsdelivr the first time you open it).
+  - **▶ Visualize**: an animated, step-by-step walk-through of the solution on the problem's sample data,
+    computed by real PostgreSQL in your browser ([PGlite](https://pglite.dev), loaded from jsdelivr the first
+    time you open it). The query is split into the steps the database performs, grouped by section (each CTE,
+    subquery, UNION part, then the main query), and the SQL for the current step is highlighted:
+    - **JOIN**: both source tables above the joined rows; hover a joined row to see which source rows made it,
+      unmatched sides are NULL-shaded.
+    - **WHERE**: one ✓ / ✗ / NULL column per condition (split at AND / OR); dropped rows are struck out.
+    - **GROUP BY / HAVING**: rows slide into colour bands, each band collapses into one summary row showing
+      the aggregates (and the value each aggregate reads, e.g. the CASE inside a conditional SUM).
+    - **Window functions**: partitions as colour bands, PARTITION / ORDER columns tagged; the animation walks
+      each row and highlights its frame (running totals, rolling averages), the row LAG/LEAD copies from, or
+      the rows a rank is computed against and its ties. Hover any value to see the same.
+    - **SELECT / CASE**: new columns shaded, each CASE value tagged with the branch that fired.
+    - **DISTINCT / ORDER BY / LIMIT**: duplicates struck, rows re-sorted, rows past the LIMIT/OFFSET cut.
+    - **UNION**, correlated and uncorrelated subqueries, recursive CTEs, SQL functions (lc177).
+    - **Writes**: DELETE/UPDATE preview of which rows change, then a before → after diff of every table
+      (so trigger side effects show up), and the trigger rejecting bad input.
+
+    *▶ Play all* runs every step in order; *↺ Replay* re-runs one. Animations are skipped when your system
+    asks for reduced motion.
   - **Try it**: write your own query, run it on the sample data and *Check answer* against the reference.
   - **Sample data**: the example tables, plus a setup script for your dialect (paste into db-fiddle).
   - **Concepts**: the interactive concept visuals that apply to that problem.
@@ -29,9 +45,12 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
   running totals, rolling windows, LAG/LEAD, gaps & islands, retention, median/mode, pivot/unpivot,
   MySQL / PostgreSQL / SQL Server date & string cheat sheets, DML, recursive CTEs, procedures and triggers.
 - **Visualizations** (interactive): execution order, JOIN types, GROUP BY with WHERE vs HAVING,
-  ROW_NUMBER/RANK/DENSE_RANK, window frames, LAG/LEAD, gaps & islands, pivot/unpivot,
+  relational division ("bought every product", with the COUNT(*) trap), median & mode (frequency tables with a
+  running total), ROW_NUMBER/RANK/DENSE_RANK, window frames, LAG/LEAD, gaps & islands, retention
+  (retained / reactivated / new / churned per month), pivot/unpivot, UNION / UNION ALL / INTERSECT / EXCEPT,
   recursive CTE step-through, NULL three-valued logic, conditional aggregation, rates & integer division per dialect,
-  DELETE/UPDATE/trigger before → after, date maths per dialect.
+  DELETE/UPDATE/trigger before → after, date maths per dialect, and string functions / LIKE / regex /
+  STRING_AGG per dialect.
 - **Review**: flashcard drill over unsolved / starred / solved / per-week pools.
 - **Group**: everyone gets a unique public ID (e.g. `3FA9-C21B`), a private access code (`SQLM-XXXX-XXXX-XXXX`)
   and an optional name. Share your progress link; opening a friend's link adds them to your progress board
@@ -90,5 +109,8 @@ then visit http://localhost:8000.
 - Sample data per problem: `assets/js/seeds.js` (tables, column types, rows).
 - Patterns / cheat sheets: `assets/js/patterns.js` (the `PATTERN_DIALECTS` block at the end holds the
   per-dialect versions).
-- Visualizations: `assets/js/visuals.js`. Per-problem visualizer and sandbox: `assets/js/lab.js`.
+- Concept visualizations: `assets/js/visuals.js` and `assets/js/visuals2.js`; which ones a problem shows comes
+  from its `viz` list plus its patterns (`PAT2VIZ` in `assets/js/app.js`).
+- Per-problem step-through visualizer: `assets/js/steps.js` (parses the solution into steps, runs each on PGlite,
+  renders and animates it). Sandbox and the PGlite loader: `assets/js/lab.js`.
 - Group / IDs / sync: `assets/js/group.js`, settings in `assets/js/config.js`.

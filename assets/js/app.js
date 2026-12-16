@@ -29,10 +29,10 @@
 
   // every problem gets concept visuals: its own list + ones implied by its patterns
   const PAT2VIZ = {
-    skeleton: "v-order", null: "v-null", union: "v-pivot", joins: "v-joins", "anti-join": "v-joins", "self-join": "v-joins", "cross-join": "v-joins",
-    "cond-agg": "v-condagg", rates: "v-rates", division: "v-groupby", "window-syntax": "v-rank", "top-n": "v-rank", nth: "v-rank", latest: "v-rank",
-    running: "v-frame", rolling: "v-frame", "lag-lead": "v-laglead", islands: "v-islands", retention: "v-joins", "median-mode": "v-groupby",
-    pivot: "v-pivot", dates: "v-dates", strings: "v-dates", dml: "v-dml", recursive: "v-recursive", procs: "v-dml", triggers: "v-dml",
+    skeleton: "v-order", null: "v-null", union: "v-setops", joins: "v-joins", "anti-join": "v-joins", "self-join": "v-joins", "cross-join": "v-joins",
+    "cond-agg": "v-condagg", rates: "v-rates", division: "v-division", "window-syntax": "v-rank", "top-n": "v-rank", nth: "v-rank", latest: "v-rank",
+    running: "v-frame", rolling: "v-frame", "lag-lead": "v-laglead", islands: "v-islands", retention: "v-retention", "median-mode": "v-median",
+    pivot: "v-pivot", dates: "v-dates", strings: "v-strings", dml: "v-dml", recursive: "v-recursive", procs: "v-dml", triggers: "v-dml",
   };
   ALL.forEach((p) => {
     const list = (p.viz || []).slice();
@@ -336,7 +336,7 @@
       const d = dialectFor(p);
       if (kind === "viz") {
         const note = d !== "postgres" ? `Runs on real PostgreSQL in your browser, so this walk-through uses the PostgreSQL version of the solution (${DIALECTS[d]} logic is the same).` : "";
-        LAB.mountSteps(el, p, pgSol, seed, note);
+        (window.SQLM_STEPS ? window.SQLM_STEPS.mount : LAB.mountSteps)(el, p, pgSol, seed, note);
       } else if (kind === "try") {
         LAB.mountTry(el, p, pgSol, seed, { onSolved: () => { if (!state.done[p.id]) { state.done[p.id] = Date.now(); save(); updateProgress(); toast("Nice! Marked as solved ✓"); } } });
       } else if (kind === "data") {

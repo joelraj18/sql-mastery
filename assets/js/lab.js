@@ -546,7 +546,7 @@
   }
 
   const api = { setupSQL, scan, splitStatements, parseWith, clauses, groupExprs, buildStages, buildScriptStages, renderStage, withData, q, runScript, sameResult, norm,
-    mountSteps, mountTry, sampleHTML, tableHTML, getDB, _setDB: (p) => { dbPromise = p; } };
+    mountSteps, mountTry, sampleHTML, tableHTML, getDB, errHTML, _setDB: (p) => { dbPromise = p; } };
   root.SQLM_LAB = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
