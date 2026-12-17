@@ -394,6 +394,28 @@ SET search_path TO public, compat;`;
         near(t, ci, (v) => Math.abs(String(v).length - n)).forEach((j, k) => push("boundary", `${t.name}.${t.cols[ci][0]} is exactly ${n} characters long in one row (the edge of ${op})`, ti, (sd) => { const v = String(sd.tables[ti].rows[j][ci]); sd.tables[ti].rows[j][ci] = (v + "x".repeat(n)).slice(0, n); }, fl, g + ":" + k));
       });
     }
+    // a tie for the top value inside one partition of RANK()/DENSE_RANK() (ROW_NUMBER would drop one)
+    const rk = /\b(RANK|DENSE_RANK)\s*\(\s*\)\s*OVER\s*\(\s*(?:PARTITION\s+BY\s+([^()]*?)\s+)?ORDER\s+BY\s+(?:\w+\.)?([A-Za-z_]\w*)(\s+(?:ASC|DESC))?\s*\)/gi;
+    while ((m = rk.exec(src))) {
+      const fl = src.slice(0, m.index) + "ROW_NUMBER" + src.slice(m.index + m[1].length), desc = /DESC/i.test(m[4] || ""), g = "rk" + gid++;
+      const parts = (m[2] || "").split(",").map((x) => x.trim().replace(/^\w+\./, "")).filter(Boolean);
+      where(m[3]).forEach(({ t, ti, ci, ty }) => {
+        if (!NUMT.has(ty) && ty !== "date" && ty !== "ts") return;
+        const pc = parts.map((pn) => t.cols.findIndex((c) => c[0].toLowerCase() === pn.toLowerCase()));
+        if (pc.some((x) => x < 0)) return; // partition column lives in another table: skip
+        const groups = new Map();
+        t.rows.forEach((r, k) => { if (r[ci] === null) return; const key = JSON.stringify(pc.map((x) => r[x])); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(k); });
+        const cmpv = (a, b) => (ty === "date" || ty === "ts" ? dateOf(a) - dateOf(b) : a - b) * (desc ? -1 : 1);
+        let n = 0;
+        for (const ks of groups.values()) {
+          if (n >= 3) break;
+          const sorted = ks.slice().sort((a, b) => cmpv(t.rows[a][ci], t.rows[b][ci]));
+          if (sorted.length < 2 || cmpv(t.rows[sorted[0]][ci], t.rows[sorted[1]][ci]) === 0) continue;
+          const [top, second] = sorted;
+          push("tie", `a tie for the top ${t.cols[ci][0]}${pc.length ? ` within one ${parts.join(" + ")}` : ""} (${t.name})`, ti, (sd) => { sd.tables[ti].rows[second][ci] = sd.tables[ti].rows[top][ci]; }, fl, g + ":" + n++);
+        }
+      });
+    }
     // column vs column on a numeric measure: make every value equal
     const cc = /(?:\b\w+\.)?\b([A-Za-z_]\w*)\s*(>=|<=|>|<)\s*(?:\w+\.)?([A-Za-z_]\w*)\b(?!\s*\()/g;
     while ((m = cc.exec(src))) {
@@ -459,16 +481,16 @@ SET search_path TO public, compat;`;
       let ok = true;
       for (const r of refs) { const x = await tryRun(v.seed, r); if (x.err) { ok = false; break; } rs.push(x.res); }
       if (!ok || rs.some((x) => !S(x, rs[0]))) continue;
-      if (v.kind === "boundary") {
+      if (v.flip) {
         const g = String(v.group || "").replace(/:\d+$/, "");
-        if (good.some((x) => x.kind === "boundary" && String(x.group || "").replace(/:\d+$/, "") === g && x.label === v.label)) continue;
+        if (good.some((x) => x.flip && String(x.group || "").replace(/:\d+$/, "") === g && x.label === v.label)) continue;
         if (v.flip) { const f = await tryRun(v.seed, v.flip); if (!f.err && S(f.res, rs[0])) continue; } // > vs >= gives the same answer here: useless
       }
       good.push({ ...v, expect: rs[0], changes: !S(rs[0], base) });
     }
     // boundary data discriminates even when it doesn't change the answer (> vs >= does change it)
     const order = { boundary: 0, tie: 1, null: 2, dup: 3, empty: 4, single: 5 };
-    const pri = (v) => v.changes || v.kind === "boundary";
+    const pri = (v) => v.changes || !!v.flip;
     good.sort((a, b) => (pri(b) - pri(a)) || (order[a.kind] - order[b.kind]));
     const out = { base, list: good.slice(0, max || 10), refsAgree: refs.length };
     cache.set(id, out);

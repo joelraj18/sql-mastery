@@ -62,7 +62,8 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     tables, and **boundary data** built from the solution's own comparisons: a value exactly on
     `area >= 3000000`, both ends of a `BETWEEN`, a string exactly N long for `CHAR_LENGTH(x) > N`, equal values
     for `w1.temperature > w2.temperature`; each is kept only if flipping `>`/`>=` changes the answer, so a
-    `>` vs `>=` slip can't pass as correct), plus lint for classic traps (`= NULL`, `NOT IN` + NULL, WHERE on a LEFT JOIN's right table,
+    `>` vs `>=` slip can't pass as correct; likewise a tie for the top value *inside one group* of a
+    `RANK() OVER (PARTITION BY …)`, kept only if `ROW_NUMBER()` would answer differently), plus lint for classic traps (`= NULL`, `NOT IN` + NULL, WHERE on a LEFT JOIN's right table,
     integer division, `LIMIT 1` with ties…). The AI only judges correctness from these results, so it can't
     hallucinate a verdict.
   - **Your dialect is respected.** MySQL and SQL Server queries are translated to run in the browser's
