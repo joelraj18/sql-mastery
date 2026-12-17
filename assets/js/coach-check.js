@@ -423,11 +423,14 @@ SET search_path TO public, compat;`;
     };
     let m;
     let gid = 0;
+    const bounds = [];
     const cmp = new RegExp(`(?:\\b\\w+\\.)?\\b([A-Za-z_]\\w*)(\\s*\\)?\\s*)(>=|<=|>|<)\\s*${LIT}`, "g");
     while ((m = cmp.exec(src))) {
       if (/^(AND|OR|NOT|WHERE|ON|HAVING|THEN|ELSE|WHEN)$/i.test(m[1])) continue;
       if (m[2].includes(")") && !/\b(MIN|MAX)\s*\(\s*(?:\w+\.)?$/i.test(src.slice(0, m.index + m[0].indexOf(m[1])))) continue; // f(col) > x: only MIN/MAX keep the value
-      onValue(m[1], m[4], m[3], flipAt(m, m[1].length + m[0].indexOf(m[1]) + m[2].length, m[3]), gid++);
+      const f = flipAt(m, m[1].length + m[0].indexOf(m[1]) + m[2].length, m[3]);
+      if (!m[2].includes(")")) bounds.push({ col: m[1].toLowerCase(), op: m[3], raw: m[4], flip: f });
+      onValue(m[1], m[4], m[3], f, gid++);
     }
     const rev = new RegExp(`${LIT}\\s*(>=|<=|>|<)\\s*(?:\\w+\\.)?([A-Za-z_]\\w*)\\b(?!\\s*\\()`, "g");
     while ((m = rev.exec(src))) onValue(m[3], m[1], m[2], flipAt(m, m[0].indexOf(m[2], m[1].length), m[2]), gid++);
@@ -528,6 +531,53 @@ SET search_path TO public, compat;`;
           push("boundary", `two ${t.name} rows are exactly ${n} ${unit}${n > 1 ? "s" : ""} apart${pc.length ? " (same " + pm[1].trim() + ")" : ""}: the edge of ${op}`, ti, (sd) => { sd.tables[ti].rows[i1][ci] = fmt(addU(sd.tables[ti].rows[i0][ci]), ty); }, fl, g + ":" + k));
       });
     }
+    // a range lo <= col < hi: move EVERY row inside it onto one edge (one row moved rarely matters when
+    // the same user/group has other rows in the range)
+    const litOf = (ty, raw) => {
+      const lit = raw.replace(/^'|'$/g, "");
+      if (NUMT.has(ty) && /^-?\d+(\.\d+)?$/.test(lit)) return { val: +lit, key: +lit, k: (v) => +v };
+      if ((ty === "date" || ty === "ts") && /^\d{4}-\d{2}-\d{2}( \d{2}:\d{2}(:\d{2})?)?$/.test(lit)) {
+        const val = ty === "ts" && lit.length === 10 ? lit + " 00:00:00" : lit;
+        if (ty === "date" && lit.length > 10) return null;
+        return { val, key: utc(val).getTime(), k: (v) => utc(v).getTime() };
+      }
+      return null;
+    };
+    bounds.forEach((lo) => {
+      if (lo.op !== ">=" && lo.op !== ">") return;
+      bounds.forEach((hi) => {
+        if (hi.col !== lo.col || (hi.op !== "<" && hi.op !== "<=")) return;
+        where(lo.col).forEach(({ t, ti, ci, ty }) => {
+          const a = litOf(ty, lo.raw), b = litOf(ty, hi.raw);
+          if (!a || !b || a.key >= b.key) return;
+          const ins = (v) => { const x = a.k(v); return (lo.op === ">=" ? x >= a.key : x > a.key) && (hi.op === "<" ? x < b.key : x <= b.key); };
+          const rows = t.rows.map((r, k) => (r[ci] !== null && ins(r[ci]) ? k : -1)).filter((k) => k >= 0);
+          if (rows.length < 2) return;
+          const g = "rg" + gid++, show = (x) => String(x.val).replace(/ 00:00:00$/, "");
+          push("boundary", `every ${t.name}.${t.cols[ci][0]} from ${show(a)} to ${show(b)} moved to exactly ${show(a)} (the edge of ${lo.op})`, ti, (sd) => { rows.forEach((k) => { sd.tables[ti].rows[k][ci] = a.val; }); }, lo.flip, g + ":0");
+          push("boundary", `every ${t.name}.${t.cols[ci][0]} from ${show(a)} to ${show(b)} moved to exactly ${show(b)} (the edge of ${hi.op})`, ti, (sd) => { rows.forEach((k) => { sd.tables[ti].rows[k][ci] = b.val; }); }, hi.flip, g + "h:0");
+        });
+      });
+    });
+    // a threshold on a count or a computed value (HAVING COUNT(*) >= 5, run_len >= 3): one row fewer or one
+    // more can land the count exactly on the edge
+    const thr = /(?:\b(COUNT|SUM)\s*\([^()]*\)|(?:\b\w+\.)?\b([A-Za-z_]\w*))\s*(>=|<=|>|<)\s*(\d+)\b(?!\s*[.\-:])/gi;
+    const colNames = new Set(seed.tables.flatMap((t) => t.cols.map((c) => c[0].toLowerCase())));
+    while ((m = thr.exec(src))) {
+      if (m[2] && (colNames.has(m[2].toLowerCase()) || /^(AND|OR|NOT|WHERE|ON|HAVING|THEN|ELSE|WHEN|LIMIT|OFFSET|INTERVAL)$/i.test(m[2]))) continue;
+      if (m[2] && /\)\s*$/.test(src.slice(0, m.index))) continue;
+      const op = m[3], fl = flipAt(m, m[0].lastIndexOf(op, m[0].length - m[4].length), op), g = "th" + gid++, what = m[0].replace(/\s+/g, " ").trim();
+      let n = 0;
+      seed.tables.forEach((t, ti) => {
+        if (t.rows.length < 2) return;
+        const pk = pkIndex(t);
+        t.rows.slice(0, 10).forEach((r, k) => {
+          const id = `${t.cols[0][0]} = ${r[0]}`;
+          push("boundary", `${t.name} without the row ${id} (a count lands on the edge of ${what})`, ti, (sd) => { sd.tables[ti].rows.splice(k, 1); }, fl, g + ":" + n++);
+          push("boundary", `${t.name} with ${pk >= 0 ? "a copy of the row " + id + " (new id)" : "the row " + id + " twice"} (a count lands on the edge of ${what})`, ti, (sd) => { const tt = sd.tables[ti], c = tt.rows[k].slice(); if (pk >= 0) c[0] = Math.max(...tt.rows.map((x) => x[0])) + 1; tt.rows.push(c); }, fl, g + ":" + n++);
+        });
+      });
+    }
     // column vs column on a numeric measure: make every value equal
     const cc = /(?:\b\w+\.)?\b([A-Za-z_]\w*)\s*(>=|<=|>|<)\s*(?:\w+\.)?([A-Za-z_]\w*)\b(?!\s*\()/g;
     while ((m = cc.exec(src))) {
@@ -595,7 +645,7 @@ SET search_path TO public, compat;`;
       if (!ok || rs.some((x) => !S(x, rs[0]))) continue;
       if (v.flip) {
         const g = String(v.group || "").replace(/:\d+$/, "");
-        if (good.some((x) => x.flip && String(x.group || "").replace(/:\d+$/, "") === g && x.label === v.label)) continue;
+        if (good.some((x) => x.flip && String(x.group || "").replace(/:\d+$/, "") === g)) continue; // one per comparison
         if (v.flip) { const f = await tryRun(v.seed, v.flip); if (!f.err && S(f.res, rs[0])) continue; } // > vs >= gives the same answer here: useless
       }
       let alt = null;
