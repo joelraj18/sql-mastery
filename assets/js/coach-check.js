@@ -343,9 +343,75 @@ SET search_path TO public, compat;`;
   }
   const isKeyName = (n) => /(^id$|_id$|Id$)/.test(n);
 
-  function variants(seed) {
+  // Boundary data taken from the reference's own comparisons: a value exactly on `area >= 3000000`,
+  // on both ends of a BETWEEN, a string exactly N long for CHAR_LENGTH(x) > N, and equal values
+  // for column-vs-column comparisons (w1.temperature > w2.temperature). Catches > vs >= slips.
+  function boundaryVariants(seed, sql) {
+    if (!sql || !seed || !seed.tables) return [];
+    const src = sql.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, " "), out = [], seen = new Set();
+    const LIT = "('(?:[^']|'')*'|-?\\d+(?:\\.\\d+)?)";
+    const where = (col) => { const r = []; seed.tables.forEach((t, ti) => t.cols.forEach(([cn, ty], ci) => { if (cn.toLowerCase() === col.toLowerCase() && t.rows.length) r.push({ t, ti, ci, ty }); })); return r; };
+    const dateOf = (v) => Date.parse(String(v).replace(" ", "T"));
+    // each candidate carries `flip`: the reference with this one comparison loosened/tightened; it only
+    // counts if the flipped query answers differently on it (checked in validVariants)
+    const FL = { ">=": ">", ">": ">=", "<=": "<", "<": "<=", "=": "<>" };
+    const push = (kind, label, ti, mut, flip, group) => { const key = label + "|" + (group || ""); if (seen.has(key)) return; seen.add(key); const sd = clone(seed); mut(sd); out.push({ kind, label, seed: sd, table: ti, flip, group }); };
+    const flipAt = (m, opIdx, op, to) => src.slice(0, m.index + opIdx) + (to || FL[op]) + src.slice(m.index + opIdx + op.length);
+    const near = (t, ci, dist) => t.rows.map((r, k) => [k, r[ci] === null ? Infinity : dist(r[ci])]).filter((x) => x[1] > 0 && x[1] < Infinity).sort((a, b) => a[1] - b[1]).slice(0, 3).map((x) => x[0]);
+    const onValue = (col, raw, op, flip, gid) => {
+      const lit = raw.replace(/^'|'$/g, "").replace(/''/g, "'");
+      where(col).forEach(({ t, ti, ci, ty }) => {
+        let val, dist;
+        if (NUMT.has(ty) && /^-?\d+(\.\d+)?$/.test(lit)) { val = +lit; if (ty !== "num" && ty !== "float" && !Number.isInteger(val)) return; dist = (v) => Math.abs(+v - val); }
+        else if (ty === "date" && /^\d{4}-\d{2}-\d{2}$/.test(lit)) { val = lit; dist = (v) => Math.abs(dateOf(v) - dateOf(val)); }
+        else if (ty === "ts" && /^\d{4}-\d{2}-\d{2}( \d{2}:\d{2}(:\d{2})?)?$/.test(lit)) { val = lit.length === 10 ? lit + " 00:00:00" : lit; dist = (v) => Math.abs(dateOf(v) - dateOf(val)); }
+        else return;
+        near(t, ci, dist).forEach((j, n) => push("boundary", `${t.name}.${t.cols[ci][0]} is exactly ${lit} in one row (the edge of ${op})`, ti, (sd) => { sd.tables[ti].rows[j][ci] = val; }, flip, gid + ":" + n));
+      });
+    };
+    let m;
+    let gid = 0;
+    const cmp = new RegExp(`(?:\\b\\w+\\.)?\\b([A-Za-z_]\\w*)(\\s*\\)?\\s*)(>=|<=|>|<)\\s*${LIT}`, "g");
+    while ((m = cmp.exec(src))) {
+      if (/^(AND|OR|NOT|WHERE|ON|HAVING|THEN|ELSE|WHEN)$/i.test(m[1])) continue;
+      if (m[2].includes(")") && !/\b(MIN|MAX)\s*\(\s*(?:\w+\.)?$/i.test(src.slice(0, m.index + m[0].indexOf(m[1])))) continue; // f(col) > x: only MIN/MAX keep the value
+      onValue(m[1], m[4], m[3], flipAt(m, m[1].length + m[0].indexOf(m[1]) + m[2].length, m[3]), gid++);
+    }
+    const rev = new RegExp(`${LIT}\\s*(>=|<=|>|<)\\s*(?:\\w+\\.)?([A-Za-z_]\\w*)\\b(?!\\s*\\()`, "g");
+    while ((m = rev.exec(src))) onValue(m[3], m[1], m[2], flipAt(m, m[0].indexOf(m[2], m[1].length), m[2]), gid++);
+    const btw = new RegExp(`((?:\\b\\w+\\.)?\\b([A-Za-z_]\\w*))\\s+BETWEEN\\s+${LIT}\\s+AND\\s+${LIT}`, "gi");
+    while ((m = btw.exec(src))) {
+      const ex = src.slice(0, m.index) + `(${m[1]} > ${m[3]} AND ${m[1]} < ${m[4]})` + src.slice(m.index + m[0].length);
+      onValue(m[2], m[3], "BETWEEN", ex, gid++); onValue(m[2], m[4], "BETWEEN", ex, gid++);
+    }
+    // string length on the edge
+    const len = /\b(?:CHAR_LENGTH|CHARACTER_LENGTH|LENGTH|LEN)\s*\(\s*(?:\w+\.)?([A-Za-z_]\w*)\s*\)\s*(>=|<=|>|<|=)\s*(\d+)/gi;
+    while ((m = len.exec(src))) {
+      const n = +m[3], op = m[2];
+      where(m[1]).forEach(({ t, ti, ci, ty }) => {
+        if (ty !== "text") return;
+        const g = gid++, fl = flipAt(m, m[0].lastIndexOf(op, m[0].length - m[3].length), op);
+        near(t, ci, (v) => Math.abs(String(v).length - n)).forEach((j, k) => push("boundary", `${t.name}.${t.cols[ci][0]} is exactly ${n} characters long in one row (the edge of ${op})`, ti, (sd) => { const v = String(sd.tables[ti].rows[j][ci]); sd.tables[ti].rows[j][ci] = (v + "x".repeat(n)).slice(0, n); }, fl, g + ":" + k));
+      });
+    }
+    // column vs column on a numeric measure: make every value equal
+    const cc = /(?:\b\w+\.)?\b([A-Za-z_]\w*)\s*(>=|<=|>|<)\s*(?:\w+\.)?([A-Za-z_]\w*)\b(?!\s*\()/g;
+    while ((m = cc.exec(src))) {
+      [m[1], m[3]].forEach((col) => where(col).forEach(({ t, ti, ci, ty }) => {
+        if (!NUMT.has(ty) && ty !== "date" && ty !== "ts") return;
+        if (ty !== "date" && ty !== "ts" && isKeyName(t.cols[ci][0])) return;
+        if (!where(m[1] === col ? m[3] : m[1]).length) return; // the other side must be a column too
+        const v = t.rows.map((r) => r[ci]).find((x) => x !== null);
+        if (v == null || new Set(t.rows.map((r) => r[ci])).size < 2) return;
+        if (ty === "date" || ty === "ts") return; // equal dates break the data's meaning; numbers are safe
+        push("boundary", `every ${t.name}.${t.cols[ci][0]} is the same value (${v}): the edge of ${m[2]}`, ti, (sd) => { sd.tables[ti].rows.forEach((r) => { if (r[ci] !== null) r[ci] = v; }); }, flipAt(m, m[0].indexOf(m[2], m[1].length), m[2]), "cc" + gid++);
+      }));
+    }
+    return out;
+  }
+  function variants(seed, sql) {
     if (!seed || !seed.tables) return [];
-    const out = [];
+    const out = boundaryVariants(seed, sql);
     let ti = 0;
     const add = (kind, label, mut) => { const s = clone(seed); mut(s); out.push({ kind, label, seed: s, table: ti }); };
     seed.tables.forEach((t, i) => {
@@ -388,15 +454,22 @@ SET search_path TO public, compat;`;
     for (const r of refs.slice(1)) { const x = await tryRun(seed, r); if (!x.err && S(x.res, base)) same.push(r); }
     refs = same;
     const good = [];
-    for (const v of variants(seed)) {
+    for (const v of variants(seed, refs[0])) {
       const rs = [];
       let ok = true;
       for (const r of refs) { const x = await tryRun(v.seed, r); if (x.err) { ok = false; break; } rs.push(x.res); }
       if (!ok || rs.some((x) => !S(x, rs[0]))) continue;
+      if (v.kind === "boundary") {
+        const g = String(v.group || "").replace(/:\d+$/, "");
+        if (good.some((x) => x.kind === "boundary" && String(x.group || "").replace(/:\d+$/, "") === g && x.label === v.label)) continue;
+        if (v.flip) { const f = await tryRun(v.seed, v.flip); if (!f.err && S(f.res, rs[0])) continue; } // > vs >= gives the same answer here: useless
+      }
       good.push({ ...v, expect: rs[0], changes: !S(rs[0], base) });
     }
-    const order = { tie: 0, null: 1, dup: 2, empty: 3, single: 4 };
-    good.sort((a, b) => (b.changes - a.changes) || (order[a.kind] - order[b.kind]));
+    // boundary data discriminates even when it doesn't change the answer (> vs >= does change it)
+    const order = { boundary: 0, tie: 1, null: 2, dup: 3, empty: 4, single: 5 };
+    const pri = (v) => v.changes || v.kind === "boundary";
+    good.sort((a, b) => (pri(b) - pri(a)) || (order[a.kind] - order[b.kind]));
     const out = { base, list: good.slice(0, max || 10), refsAgree: refs.length };
     cache.set(id, out);
     return out;
@@ -946,7 +1019,7 @@ SET search_path TO public, compat;`;
   }
   // fast pass/fail: sample data first (most candidates fail there), then every edge case
   async function passesAll(id, seed, refs, sql, dialect) {
-    const S = LAB().sameResult, V = await validVariants(id, seed, refs, 10);
+    const S = LAB().sameResult, V = await validVariants(id, seed, refs, 12);
     const mine = await runMine(seed, sql, dialect);
     if (mine.err || !S(mine.res, V.base)) return false;
     for (const v of V.list) { const r = await runMine(v.seed, mine.sql, null, mine.compat); if (r.err || !S(r.res, v.expect)) return false; }
@@ -990,7 +1063,7 @@ SET search_path TO public, compat;`;
     if (dialect === "mysql") out.lint = out.lint.filter((l) => l.id !== "int-div"); // MySQL's / is decimal; the portability tip covers it
     if (mine.divDiffers) out.divDiffers = true;
     out.ranSql = mine.sql;
-    const V = await validVariants(id, seed, refs, 10);
+    const V = await validVariants(id, seed, refs, 12);
     const S = LAB().sameResult;
     out.base = { ok: S(mine.res, V.base), mineRows: mine.res.rows.length, mineCols: mine.res.cols.length, expRows: V.base.rows.length, expCols: V.base.cols.length, mine: trim(mine.res), expect: trim(V.base) };
     out.colsNote = colsNote(mine.res, V.base);

@@ -1025,8 +1025,8 @@
     } else if (c.base && c.base.ok) {
       const bad = (c.variants || []).filter((v) => !v.ok);
       L.push(`**Next:** imagine the data where ${bad[0] ? bad[0].label : "the edge case happens"}${c.example ? " (shown in the check above, with the expected and your output)" : ""}. Walk your query through it clause by clause: where does it go wrong?`);
-      const q = refConcepts(p).find((x) => /NULL|ties|duplicates|NO match/.test(x.q));
-      if (q) L.push(q.q);
+      if (bad[0] && bad[0].kind === "boundary") L.push("**A value exactly on the limit:** should it be in or out? Match the task's words to the operator: *more than / after* → `>`, *at least / on or after* → `>=`, *less than / before* → `<`, *at most / up to* → `<=`, and `BETWEEN a AND b` includes **both** ends. For a date range, `>= start AND < next_day` is the safe form.");
+      else { const q = refConcepts(p).find((x) => /NULL|ties|duplicates|NO match/.test(x.q)); if (q) L.push(q.q); }
     } else {
       if (c.valueDiff && c.valueDiff.kind !== "other") L.push(valueLine(c.valueDiff));
       if (c.journey && !c.colsNote) L.push(journeyLine(c.journey));
