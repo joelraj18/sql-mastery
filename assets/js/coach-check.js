@@ -390,6 +390,43 @@ SET search_path TO public, compat;`;
     }
     return out;
   }
+  // "Where did my row go?": follow one value of a missing row through the
+  // query's FROM/JOIN and WHERE steps and name the first one that drops it
+  async function journey(sql, seed, missingKeys) {
+    const ST = root.SQLM_STEPS, N = LAB().norm;
+    if (!ST || !seed || !missingKeys || !missingKeys.length) return null;
+    let stages;
+    try { stages = ST.plan(sql, seed); } catch (e) { return null; }
+    if (!stages || !stages.length) return null;
+    // a value of the missing row that really is in the input tables (prefer text such as a name)
+    const inSeed = new Set();
+    seed.tables.forEach((t) => t.rows.forEach((r) => r.forEach((v) => v !== null && inSeed.add(N(v)))));
+    const vals = missingKeys[0].split(" | ").filter((v) => v !== "NULL" && inSeed.has(v));
+    const needle = vals.find((v) => !/^-?\d+(\.\d+)?$/.test(v)) || vals[0];
+    if (needle == null) return null;
+    const has = (r) => r.rows.some((row) => row.some((v) => v !== null && N(v) === needle));
+    const steps = [];
+    let present = false, drop = null;
+    for (const st of stages.slice(0, 16)) {
+      let q = null;
+      if (st.kind === "input") q = st.run;
+      else if (st.kind === "join" && st.from) q = `${st.P || ""}SELECT * FROM ${st.from}`;
+      else if (st.kind === "where" && st.from && st.where) q = `${st.P || ""}SELECT * FROM ${st.from} WHERE ${st.where}`;
+      if (!q) { steps.push({ kind: st.kind, sec: st.sec || "", title: untag(st.title), skip: true }); continue; }
+      let r;
+      try { r = await LAB().withData(seed, (db) => LAB().q(db, q)); } catch (e) { return null; }
+      const h = has(r);
+      steps.push({ kind: st.kind, sec: st.sec || "", title: untag(st.title), has: h, n: r.rows.length });
+      if (st.kind === "input") { present = present || h; continue; }
+      if (present && !h && !drop) { drop = { kind: st.kind, title: untag(st.title), sec: st.sec || "", cond: st.kind === "where" ? st.where : st.from }; break; }
+    }
+    if (!present) return null;
+    if (!drop) {
+      const later = [...new Set(stages.filter((x) => !["input", "join", "where"].includes(x.kind)).map((x) => untag(x.title)))];
+      drop = { kind: "later", title: later.join(" / ") || "the final SELECT", sec: "" };
+    }
+    return { needle, steps: steps.filter((x) => !x.skip), drop };
+  }
   async function explainPlan(sql, seed, compat) {
     const one = LAB().splitStatements ? LAB().splitStatements(sql) : [sql];
     if (!seed || seed.check || one.length !== 1 || !/^\s*(SELECT|WITH)\b/i.test(one[0])) return "";
@@ -511,8 +548,19 @@ SET search_path TO public, compat;`;
   ];
   // blank out string literals and comments, so repairs never edit inside them
   const maskSQL = (sql) => sql.replace(/'(?:[^']|'')*'|"[^"]*"|--[^\n]*|\/\*[\s\S]*?\*\//g, (m) => " ".repeat(m.length));
-  function repairs(sql, max) {
+  function repairs(sql, max, cols) {
     const masked = maskSQL(sql), out = [], seen = new Set([sql]);
+    // a window with no PARTITION BY: try restarting it per each column of the data
+    let mw; const reW = /\bOVER\s*\(\s*(?!PARTITION\b)/gi;
+    while ((mw = reW.exec(masked))) {
+      const at = mw.index + mw[0].length;
+      (cols || []).forEach((c) => {
+        const fixed = sql.slice(0, at) + `PARTITION BY ${c} ` + sql.slice(at);
+        if (seen.has(fixed)) return;
+        seen.add(fixed);
+        out.push({ id: "partition", area: "the window (OVER …)", what: `the window runs over the whole table: it needs \`PARTITION BY ${c}\` to restart for each ${c}`, at, len: 0, rep: `PARTITION BY ${c} `, sql: fixed, late: true });
+      });
+    }
     for (const r of REPAIRS) {
       r.re.lastIndex = 0;
       const src = r.raw ? sql : masked;
@@ -530,7 +578,9 @@ SET search_path TO public, compat;`;
         });
       }
     }
-    return out.slice(0, max || 40);
+    // token swaps first, then the (many) PARTITION BY guesses
+    out.sort((a, b) => (a.late ? 1 : 0) - (b.late ? 1 : 0));
+    return out.slice(0, max || 60);
   }
   // fast pass/fail: sample data first (most candidates fail there), then every edge case
   async function passesAll(id, seed, refs, sql) {
@@ -543,14 +593,15 @@ SET search_path TO public, compat;`;
   async function oneFix(args) {
     const { id, sql, refs, seed } = args, t0 = Date.now(), budget = args.budget || 4000;
     if (!seed || !refs || !refs.length || !sql) return { fix: null };
-    const cands = repairs(sql);
+    const cols = [...new Set(seed.tables.flatMap((t) => t.cols.map((c) => c[0])))];
+    const cands = repairs(sql, 60, cols);
     let tried = 0;
     for (const c of cands) {
       if (Date.now() - t0 > budget) return { fix: null, tried, total: cands.length, ms: Date.now() - t0, outOfTime: true };
       tried++;
       if (!(await passesAll(id, seed, refs, c.sql))) continue;
       const ls = sql.slice(0, c.at).split("\n").length, lines = sql.split("\n"), fl = c.sql.split("\n");
-      return { fix: { id: c.id, area: c.area, what: c.what, line: ls, lines: lines.length, before: lines[ls - 1].trim(), after: (fl[ls - 1] || "").trim(), token: sql.substr(c.at, c.len), rep: c.rep, sql: c.sql }, tried, total: cands.length, ms: Date.now() - t0 };
+      return { fix: { id: c.id, area: c.area, what: c.what, line: ls, lines: lines.length, before: lines[ls - 1].trim(), after: (fl[ls - 1] || "").trim(), token: c.len ? sql.substr(c.at, c.len) : "", rep: c.rep, insert: !c.len, sql: c.sql }, tried, total: cands.length, ms: Date.now() - t0 };
     }
     return { fix: null, tried, total: cands.length, ms: Date.now() - t0 };
   }
@@ -574,6 +625,7 @@ SET search_path TO public, compat;`;
     out.base = { ok: S(mine.res, V.base), mineRows: mine.res.rows.length, mineCols: mine.res.cols.length, expRows: V.base.rows.length, expCols: V.base.cols.length, mine: trim(mine.res), expect: trim(V.base) };
     out.colsNote = colsNote(mine.res, V.base);
     if (!out.base.ok && mine.res.cols.length === V.base.cols.length) Object.assign(out.base, rowDiff(mine.res, V.base));
+    if (!out.base.ok && out.base.missingN) { try { out.journey = await journey(mine.sql, seed, out.base.missing); } catch (e) { out.journey = null; } }
     out.variants = [];
     for (const v of V.list) {
       const r = await runMine(v.seed, mine.sql);
@@ -634,6 +686,7 @@ SET search_path TO public, compat;`;
       }
       if (bad.length && r.confidence !== "high") L.push("(Only one reference solution exists, so an edge case may be ruled out by the problem's constraints.)");
       if (r.shim && r.shim.length) L.push(`Note: it was run on PostgreSQL after translating: ${r.shim.join(", ")}.`);
+      if (r.journey) L.push(`Row tracker: the expected value '${r.journey.needle}' is in the input data, but ${r.journey.drop.kind === "later" ? `it survives the FROM/JOIN/WHERE steps and is lost later (${r.journey.drop.title})` : `the ${r.journey.drop.title} step${r.journey.drop.sec && r.journey.drop.sec !== "Input" ? ` in ${r.journey.drop.sec}` : ""} drops it (${r.journey.drop.cond})`}.`);
       if (r.trace && r.trace.length) L.push("How the learner's query ran on the sample data, step by step: " + r.trace.filter((t) => t.note).map((t) => `${t.sec && t.sec !== "Input" ? t.sec + " › " : ""}${t.title}: ${t.note}`).join(" → "));
       if (r.example && r.example.mine) L.push(`Example of the failing edge case (${r.example.label}): expected ${r.example.expect.rows.length} row(s) ${r.example.expect.rows.slice(0, 3).map((x) => "(" + x.join(", ") + ")").join(" ")}, the learner's query gave ${r.example.mine.rows.length} row(s) ${r.example.mine.rows.slice(0, 3).map((x) => "(" + x.join(", ") + ")").join(" ")}.`);
     } else if (r.note) L.push(r.note);
@@ -651,7 +704,7 @@ SET search_path TO public, compat;`;
     return L.join("\n");
   }
 
-  const api = { check, expected, mutants, bugPuzzles, mutationKey, repairs, oneFix, REPAIRS, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _cache: cache };
+  const api = { check, expected, journey, mutants, bugPuzzles, mutationKey, repairs, oneFix, REPAIRS, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _cache: cache };
   root.SQLM_CHECK = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

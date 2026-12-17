@@ -175,7 +175,7 @@
         if (lastFactsKept) continue;
         lastFactsKept = true;
         const perf = (intent === "perf" || lvl() === "expert") && m.perfFacts ? "\n" + m.perfFacts : "";
-        const fx = m.fix && m.fix.token && m.fix.rep ? `\nONE-CHANGE FIX (verified: this single edit makes the query pass the sample and every edge case. Guide the learner toward it with a question about ${m.fix.area}; do NOT state the edit unless they ask for it): line ${m.fix.line}, change \`${m.fix.token.trim()}\` to \`${m.fix.rep.trim()}\`. Why: ${m.fix.what.replace(/`/g, "")}.` : "";
+        const fx = m.fix && m.fix.rep ? `\nONE-CHANGE FIX (verified: this single edit makes the query pass the sample and every edge case. Guide the learner toward it with a question about ${m.fix.area}; do NOT state the edit unless they ask for it): line ${m.fix.line}, ${m.fix.token ? `change \`${m.fix.token.trim()}\` to` : "insert"} \`${m.fix.rep.trim()}\`. Why: ${m.fix.what.replace(/`/g, "")}.` : "";
         content = `FACTS (automatic run of the learner's query on PostgreSQL):\n${m.facts}${fx}${perf}\nThe query was:\n${m.sql}`;
       }
       const c = est(content);
@@ -318,7 +318,7 @@
     "not-in": "is the condition the right way round?", in: "is the condition the right way round?", "not-exists": "is the condition the right way round?", exists: "is the condition the right way round?",
     "and-or": "must a row meet both conditions, or either one?", "or-and": "must a row meet both conditions, or either one?",
     "int-div": "what is 1 / 2 in integer arithmetic?", "or-null": "what happens to rows where that column is NULL?", coalesce: "what does SUM/COUNT give when there are no rows at all?",
-    "sum-case": "what does COUNT count when the CASE returns 0?", "plus-n": "is the number in that expression off by one?", frame: "how many rows should the window frame cover?", interval: "is the date gap off by one?",
+    "sum-case": "what does COUNT count when the CASE returns 0?", partition: "should the window restart for each group, or run over the whole table?", "plus-n": "is the number in that expression off by one?", frame: "how many rows should the window frame cover?", interval: "is the date gap off by one?",
   };
   function fixNote(f, prevFix) {
     const lv = lvl(), where = f.lines > 1 ? ` on line ${f.line}` : "";
@@ -336,6 +336,28 @@
   function fixShow(f) {
     const [a, b] = clipPair(f.before, f.after);
     return `**The change${f.lines > 1 ? ` (line ${f.line})` : ""}:** ${f.what}.\n\`\`\`diff\n- ${a}\n+ ${b}\n\`\`\`\nIn an interview, say it like this: "I found it: ${f.what.replace(/`/g, "").replace(/:.*/, "")}. Let me re-run my edge cases."`;
+  }
+  // the next unsolved problem that practises the same pattern
+  function nextProblem(p) {
+    const A = APP(), all = A.ALL || [], done = (A.state && A.state.done) || {};
+    const pats = new Set(p.patterns || []), tags = new Set(p.tags || []), at = all.findIndex((x) => x.id === p.id);
+    let best = null, bs = 0;
+    all.forEach((x, i) => {
+      if (x.id === p.id || done[x.id]) return;
+      const sp = (x.patterns || []).filter((k) => pats.has(k)).length, stg = (x.tags || []).filter((k) => tags.has(k)).length;
+      const sc = sp * 4 + stg + (i > at ? 0.5 : 0) - Math.abs(i - at) / 1000;
+      if (sp + stg && sc > bs) { bs = sc; best = x; }
+    });
+    return best;
+  }
+  function nextNote(p) {
+    const A = APP(), done = A.state && A.state.done && A.state.done[p.id], x = nextProblem(p);
+    const acts = [];
+    if (!done && A.state) acts.push([`done:${p.id}`, "Mark this one solved ✓"]);
+    if (x) acts.push([`open:${x.id}`, `Open ${x.week}.${x.idx} in the coach`]);
+    if (!acts.length) return null;
+    const shared = x ? (x.patterns || []).filter((k) => (p.patterns || []).includes(k)).concat((x.tags || []).filter((k) => (p.tags || []).includes(k))) : [];
+    return { t: x ? `**Lock it in:** practise the same pattern next on **${x.week}.${x.idx} ${x.title}** (${x.diff}${shared.length ? `, also ${[...new Set(shared)].slice(0, 2).join(" + ")}` : ""}).` : "**Solved.** Mark it so it counts towards your progress (and your review schedule).", acts };
   }
   function offlineEdges(p) {
     const D = DATA[p.id] || {};
@@ -677,13 +699,14 @@
     "cond-count": ["counting with CASE", "COUNT counts every non-NULL value, zeros included: use SUM(CASE … 1 ELSE 0 END)."],
     neighbour: ["LAG vs LEAD", "Say which row you compare with: the previous one (LAG) or the next one (LEAD)."],
     "agg-fn": ["MIN vs MAX", "Name the extreme you need before writing the aggregate."],
+    partition: ["PARTITION BY in windows", "Ask \"per what?\": if the ranking or total restarts for each group, the window needs PARTITION BY."],
   };
   // which weak spot a verified one-change fix points at
   const FIX_WEAK = { "eq-null": "eq-null", "ne-null": "eq-null", "inner-left": "join-type", "left-inner": "join-type", rownum: "tie", rank: "tie", dense: "tie",
     gt: "boundary", gte: "boundary", lt: "boundary", lte: "boundary", "union-all": "union", union: "union", "count-distinct": "count-distinct", "count-plain": "count-distinct",
     "count-star": "null", "add-distinct": "dup", "rm-distinct": "dup", desc: "sort", asc: "sort", "add-desc": "sort", "min-max": "agg-fn", "max-min": "agg-fn",
     "lag-lead": "neighbour", "lead-lag": "neighbour", "not-in": "negation", in: "negation", "not-exists": "negation", exists: "negation", "and-or": "logic-ops", "or-and": "logic-ops",
-    "int-div": "int-div", "or-null": "null", coalesce: "null", "sum-case": "cond-count", "plus-n": "off-by-one", frame: "off-by-one", interval: "off-by-one" };
+    "int-div": "int-div", "or-null": "null", coalesce: "null", "sum-case": "cond-count", partition: "partition", "plus-n": "off-by-one", frame: "off-by-one", interval: "off-by-one" };
   function buildProfile(rooms) {
     const P = { at: Date.now(), tried: 0, solved: 0, firstTry: 0, hints: 0, solEarly: 0, bugs: { r: 0, t: 0 }, quiz: { r: 0, t: 0 }, weak: {}, revisit: [], due: [], scores: [] };
     rooms.forEach((r) => {
@@ -792,6 +815,17 @@
     return offlineApproach(p, text);
   }
   // the next debugging step after a check (the card above already shows the verdict)
+  // why a step drops a row, in plain words
+  function dropWhy(j) {
+    const d = j.drop;
+    if (d.kind === "join") return /\bLEFT\b/i.test(d.cond || "") ? "The JOIN's ON condition doesn't match it." : "An inner JOIN keeps only rows that have a match on the other side; this one has none. A LEFT JOIN keeps it.";
+    if (d.kind === "where") return `This condition isn't TRUE for that row: \`${d.cond}\`. Remember: anything compared with NULL is not TRUE, so NULL rows are dropped too.`;
+    return `It survives every JOIN and WHERE, so it's lost in a later step: ${d.title}.`;
+  }
+  function journeyLine(j) {
+    const d = j.drop;
+    return `**Where did \`${j.needle}\` go?** It's in your input data, but ${d.kind === "later" ? `it's lost after the joins and filters (${d.title})` : `**${d.title}${d.sec && d.sec !== "Input" && d.sec !== "Main" ? ` (in ${d.sec})` : ""}** drops it`}. ${dropWhy(j)}`;
+  }
   function nextAfterCheck(p, c) {
     const D = DATA[p.id] || {}, L = [];
     if (c.timeout || c.error) {
@@ -810,9 +844,10 @@
       const q = refConcepts(p).find((x) => /NULL|ties|duplicates|NO match/.test(x.q));
       if (q) L.push(q.q);
     } else {
+      if (c.journey && !c.colsNote) L.push(journeyLine(c.journey));
       if (lvl() === "beginner") L.push("**Compare the two tables** in the check above (your result vs expected). Then open **How your query ran** and find the step where the row count stops matching what you expect. **▶ Step through it** shows each step visually.");
       if (c.colsNote) L.push("**First** make the columns match exactly (names and order). That's the cheapest fix.");
-      if (c.base && c.base.missingN) L.push(`**Trace a missing row**, e.g. \`(${c.base.missing[0]})\`: which clause (JOIN, WHERE, HAVING) drops it?`);
+      if (!c.journey && c.base && c.base.missingN) L.push(`**Trace a missing row**, e.g. \`(${c.base.missing[0]})\`: which clause (JOIN, WHERE, HAVING) drops it?`);
       if (c.base && c.base.extraN) L.push(`**For an extra/wrong row**, e.g. \`(${c.base.extra[0]})\`: which condition should have removed or changed it?`);
       const q = refConcepts(p)[0];
       if (q) L.push(`Then ask yourself: ${q.q}`);
@@ -1045,6 +1080,7 @@
     const tbls = (m.tables || []).map((t) => tblHTML(t, { title: esc(t.title || "") })).join("");
     const acts = m.acts ? `<div class="cm-acts">${m.acts.map(([k, t]) => {
       const on = k === "level:" + level, q = /^quiz:/.test(k) && m.answered ? k.split(":") : null;
+      if (/^done:/.test(k) && ((APP().state || {}).done || {})[k.slice(5)]) return `<button type="button" class="btn small" disabled>✓ Solved</button>`;
       const cls = on ? " on" : q ? (q[2] === q[1] ? " right" : q[2] === m.answered ? " wrong" : "") : "";
       return `<button type="button" class="btn small${cls}" data-act="${esc(k)}"${(/^level:/.test(k) && level) || q ? " disabled" : ""}>${esc(t)}</button>`;
     }).join("")}</div>` : "";
@@ -1086,6 +1122,10 @@
       rows.push(`<details class="cc-ex"${c.base && c.base.ok ? " open" : ""}><summary>Edge case that breaks it: ${esc(ex.label)}</summary>${ex.data ? tblHTML(ex.data, { title: `Test data: ${esc(ex.data.name)}` }) : ""}<div class="cc-tbls">${ex.mine ? tblHTML(ex.mine, { title: "Yours" }) : `<div class="cc-err">Your query errors here: ${esc(ex.err || "")}</div>`}${tblHTML(ex.expect, { title: "Expected" })}</div></details>`);
     }
     // what each step did on the sample data
+    if (c.journey) {
+      const j = c.journey, steps = j.steps.filter((x) => x.kind !== "input" || x.has);
+      rows.push(`<details class="cc-journey"${lv !== "expert" ? " open" : ""}><summary>Where did <code>${esc(j.needle)}</code> go?</summary><ol>${steps.map((x) => `<li class="${x.has ? "ok" : "bad"}">${x.has ? "✓" : "✗"} ${esc((x.sec && !/^(Input|Main)$/.test(x.sec) ? x.sec + " › " : "") + x.title)}${x.kind === "input" ? ": it's here" : x.has ? `: still there (${x.n} rows)` : ": dropped here"}</li>`).join("")}${j.drop.kind === "later" ? `<li class="bad">✗ ${esc(j.drop.title)}: lost here</li>` : ""}</ol><div class="muted">${inlineMD(dropWhy(j))}</div></details>`);
+    }
     if (c.trace && c.trace.length) {
       rows.push(`<details class="cc-trace"${lv === "beginner" && c.base && !c.ok ? " open" : ""}><summary>How your query ran, step by step</summary><ol>${c.trace.map((t) => `<li><b>${esc((t.sec && t.sec !== "Input" ? t.sec + " › " : "") + t.title)}</b>${t.note ? ": " + esc(t.note) : ""}${lv === "beginner" && t.explain ? `<div class="muted">${esc(t.explain)}</div>` : ""}</li>`).join("")}</ol>${window.SQLM_STEPS && SEEDS[m.pid || (cur && cur.id)] ? `<button type="button" class="btn small" data-steps="${i}">▶ Step through it visually</button>` : ""}</details>`);
     }
@@ -1238,6 +1278,10 @@
         }
         const cn = challengeNote(room, check, sql);
         if (cn) addMsg({ r: "assistant", t: cn, local: true });
+        if (check.ok && room.msgs.filter((m) => m.r === "check" && m.check && m.check.ok).length === 1) {
+          const nx = nextNote(cur);
+          if (nx) addMsg({ r: "assistant", t: nx.t, local: true, ui: true, acts: nx.acts });
+        }
       }
       if (check) await refreshProfile().catch(() => null);
       await reply(text, intent, check, ctx);
@@ -1274,7 +1318,7 @@
     ran: c.ran, ok: c.ok, error: c.error, errorHelp: c.errorHelp, timeout: c.timeout, colsNote: c.colsNote,
     base: c.base ? { ok: c.base.ok, mineRows: c.base.mineRows, expRows: c.base.expRows, missing: c.base.missing, missingN: c.base.missingN, extra: c.base.extra, extraN: c.base.extraN, mine: c.base.mine, expect: c.base.expect } : null,
     variants: c.variants, lint: c.lint, shim: c.shim, confidence: c.confidence, ms: c.ms, note: c.note,
-    example: c.example, trace: c.trace, plan: c.plan, perf: c.perf, indexes: c.indexes, tech: c.tech, ranSql: c.ranSql,
+    example: c.example, journey: c.journey, trace: c.trace, plan: c.plan, perf: c.perf, indexes: c.indexes, tech: c.tech, ranSql: c.ranSql,
   });
 
   async function reply(text, intent, check, ctx = {}) {
@@ -1791,6 +1835,13 @@
           return send("", { intent: "iv-start" });
         }
         if (k === "open:profile") return profileDialog();
+        if (k.startsWith("open:")) { const p = (APP().BY_ID || {})[k.slice(5)]; if (p) open(p); return; }
+        if (k.startsWith("done:")) {
+          const A = APP(), id = k.slice(5);
+          if (A.state && !A.state.done[id]) { A.state.done[id] = Date.now(); if (A.save) A.save(); if (A.refresh) A.refresh(); toast("Marked as solved ✓"); }
+          act.disabled = true; act.textContent = "✓ Solved";
+          return;
+        }
         if (k === "bug:reveal") {
           if (!room.bug || busy || streaming) return toast(room.bug ? "One moment." : "That puzzle is already finished. Press Spot the bug for a new one.");
           addMsg({ r: "user", t: "Show me the bug.", intent: "bug-reveal" });
@@ -1849,6 +1900,6 @@
   window.SQLM_COACH = {
     open, close, count: (id) => counts[id] || 0,
     // for tests
-    _: { guardSpoilers, similarity, extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, offlineHint, offlineExplain, offlineTerm, offlinePerf, offlineAlt, termsIn, isTermQ, quizQuestion, quizAnswer, bugJudge, voiceStats, deliveryNote, buildProfile, refreshProfile, historyLine, tickClock, fixNote, fixShow, clipPair, dueInfo, rubricSummary, scoreRows, pickChallenge, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, setLevel, level: () => lvl(), room: () => room },
+    _: { guardSpoilers, similarity, extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, offlineHint, offlineExplain, offlineTerm, offlinePerf, offlineAlt, termsIn, isTermQ, quizQuestion, quizAnswer, bugJudge, voiceStats, deliveryNote, buildProfile, refreshProfile, historyLine, tickClock, fixNote, fixShow, clipPair, nextProblem, journeyLine, dueInfo, rubricSummary, scoreRows, pickChallenge, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, setLevel, level: () => lvl(), room: () => room },
   };
 })();

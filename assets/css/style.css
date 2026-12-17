@@ -506,6 +506,9 @@ body.coach-open .timer { right: 458px; }
 .cprof-rub li { display: grid; grid-template-columns: 110px 1fr 32px auto; align-items: center; gap: 8px; font-size: 13px; }
 .rbar { height: 8px; border-radius: 4px; background: var(--border); overflow: hidden; }
 .rbar i { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
+.cc-journey ol { margin: 6px 0; padding-left: 20px; display: grid; gap: 2px; }
+.cc-journey li.ok { color: var(--easy); }
+.cc-journey li.bad { color: var(--hard); font-weight: 600; }
 .cfix pre .dl { display: block; white-space: pre-wrap; }
 .cfix .d-del { background: var(--hard-bg); }
 .cfix .d-ins { background: var(--easy-bg); }

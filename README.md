@@ -81,9 +81,14 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     that breaks it** (its data, the expected and your output), **how your query ran step by step** (rows after
     each JOIN / WHERE / GROUP BY…) and **▶ Step through it visually**, which opens the step-through visualizer
     on your own query.
+  - **Where did my row go?** When an expected row is missing, the check follows one of its values (e.g. a
+    name) through your query's tables, JOINs and WHERE clauses and names the step that drops it, with why
+    (an inner JOIN with no match, a condition that's NULL rather than TRUE…).
+  - After your first correct check: **Mark this one solved** and a suggestion for the next unsolved problem
+    with the same pattern, opened in the coach with one click.
   - **One change fixes it:** after a failed check, the coach tries single-token edits of *your* query
     (`= NULL` → `IS NULL`, `JOIN` → `LEFT JOIN`, `ROW_NUMBER` → `DENSE_RANK`, `>` ↔ `>=`, adding
-    `COUNT(DISTINCT …)`, `OR … IS NULL`, `* 1.0`, flipped `ASC`/`DESC`, `IN`/`EXISTS` and more) and runs each one on the
+    `COUNT(DISTINCT …)`, `OR … IS NULL`, `* 1.0`, a missing `PARTITION BY`, flipped `ASC`/`DESC`, `IN`/`EXISTS` and more) and runs each one on the
     sample and edge-case data. If one passes everything, it tells you where to look (Beginner and Intermediate:
     the area and line; Expert: just "one token away" at first), and **Show me the change** reveals a before/after
     diff you can put in *Try it*. Your next hint points at the same spot, and the AI is told the fix but asked to
