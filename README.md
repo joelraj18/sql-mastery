@@ -81,6 +81,22 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     that breaks it** (its data, the expected and your output), **how your query ran step by step** (rows after
     each JOIN / WHERE / GROUP BY…) and **▶ Step through it visually**, which opens the step-through visualizer
     on your own query.
+  - **Spot the bug** (Intermediate / Expert): the reference solution with one planted bug (`>` → `>=`,
+    `LEFT JOIN` → `JOIN`, `DENSE_RANK` → `ROW_NUMBER`, a dropped `IS NULL`, `UNION ALL` → `UNION`…). Each
+    puzzle is checked on the edge-case data first, so the bug really breaks something; subtle ones still pass
+    the sample data. Say what's wrong (judged without the AI), or paste a fix and the coach checks it. The
+    reveal shows the data that exposes the bug, what the buggy query returns and the right answer.
+  - **Quiz me** (Beginner): "which term is this?" with four options, from the glossary, starting with the
+    concepts this problem uses.
+  - **Speaking pace:** spoken messages show their length and words per minute (🎙 0:42 · 138 wpm). Filler
+    words (um, like, basically, you know…) and pace feed the reply, the Talk track and the interview score.
+  - **Interview clock:** in Interviewer mode, a timer against the target time for the problem's difficulty
+    (Easy 5, Medium 12, Hard 20 min) turns amber at 75% and red past the target. If you go quiet for two
+    minutes (75 s at Expert), the interviewer nudges you to keep talking, as a real one would.
+  - **My progress & weak spots** (⋯ menu): what trips you up across every room (NULLs, ties, duplicates,
+    `= NULL`, integer division, column names…), first-try accuracy, hints, bug and quiz scores, and the
+    problems worth another go. The coach warns you when a new problem has a trap you've fallen into before,
+    and when a failed check repeats one of your patterns.
   - **Hints first:** if the AI writes out (nearly) the full solution without being asked, that code is folded
     behind "Show it anyway?". Your own queries are never folded.
   - Without WebGPU you get the built-in **offline coach**: the same query checks, progressive hints, edge

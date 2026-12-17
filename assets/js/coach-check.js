@@ -408,6 +408,65 @@ SET search_path TO public, compat;`;
     try { return { result: trim(await runOn(seed, refs[0], false)) }; } catch (e) { return { none: true, err: e.message }; }
   }
 
+
+  /* ---------------- "spot the bug": one small, realistic change to a correct query ---------------- */
+  // k = what to look for when judging the learner's answer
+  const MUTATIONS = [
+    { id: "is-null", re: /\bIS\s+NULL\b/i, to: "= NULL", what: "`IS NULL` was changed to `= NULL`, which is never true", k: /=\s*null|is null|never true|unknown/i },
+    { id: "or-null", re: /\s+OR\s+[\w.]+\s+IS\s+NULL\b/i, to: "", what: "the `OR … IS NULL` part was removed, so rows with a NULL are dropped", k: /null/i },
+    { id: "left", re: /\bLEFT\s+(OUTER\s+)?JOIN\b/i, to: "JOIN", what: "`LEFT JOIN` became an inner `JOIN`, so rows without a match disappear", k: /left|outer|inner|no match|unmatched|without a match/i },
+    { id: "dense", re: /\bDENSE_RANK\s*\(\s*\)/i, to: "ROW_NUMBER()", what: "`DENSE_RANK()` became `ROW_NUMBER()`, which breaks ties arbitrarily", k: /row_number|row number|dense|rank|tie/i },
+    { id: "rank", re: /\bRANK\s*\(\s*\)/i, to: "ROW_NUMBER()", what: "`RANK()` became `ROW_NUMBER()`, which keeps only one of several tied rows", k: /row_number|row number|rank|tie/i },
+    { id: "dense-rank", re: /\bDENSE_RANK\s*\(\s*\)/i, to: "RANK()", what: "`DENSE_RANK()` became `RANK()`, which leaves gaps after ties", k: /dense|rank|gap|tie/i },
+    { id: "gte", re: />=/, to: ">", what: "`>=` became `>`, so the boundary value itself is excluded", k: />=|>|equal|boundary|inclusive|off.by.one/i },
+    { id: "lte", re: /<=/, to: "<", what: "`<=` became `<`, so the boundary value itself is excluded", k: /<=|<|equal|boundary|inclusive|off.by.one/i },
+    { id: "union", re: /\bUNION\s+ALL\b/i, to: "UNION", what: "`UNION ALL` became `UNION`, which silently removes duplicate rows", k: /union|duplicate|dedup/i },
+    { id: "count-distinct", re: /\bCOUNT\s*\(\s*DISTINCT\s+/i, to: "COUNT(", what: "`COUNT(DISTINCT …)` became `COUNT(…)`, so duplicates are counted twice", k: /distinct|duplicate|twice|unique/i },
+    { id: "distinct", re: /\bSELECT\s+DISTINCT\b/i, to: "SELECT", what: "`DISTINCT` was removed, so duplicate rows come back", k: /distinct|duplicate|unique/i },
+    { id: "not-exists", re: /\bNOT\s+EXISTS\b/i, to: "EXISTS", what: "`NOT EXISTS` became `EXISTS`, the exact opposite set", k: /exists|opposite|not/i },
+    { id: "coalesce", re: /\bCOALESCE\s*\(\s*([^,()]+?)\s*,\s*[^()]+?\)/i, to: "$1", what: "the `COALESCE(…, default)` was removed, so NULLs leak through", k: /coalesce|null|default|ifnull/i },
+    { id: "intdiv", re: /(\*\s*1\.0\b|\b1\.0\s*\*|\b100\.0\b|::\s*(numeric|decimal|float)\b)/i, to: (m) => (/100\.0/.test(m) ? "100" : ""), what: "the `1.0` / cast was removed, so integer division drops the fraction", k: /integer|division|1\.0|decimal|cast|fraction|numeric|float/i },
+    { id: "partition", re: /\bPARTITION\s+BY\s+[^)]*?(?=\bORDER\s+BY\b)/i, to: "", what: "`PARTITION BY` was removed, so the window runs over the whole table instead of per group", k: /partition|per group|whole table|group/i },
+    { id: "frame", re: /\b(\d+)\s+PRECEDING\b/i, to: (m, n) => `${+n + 1} PRECEDING`, what: "the window frame is one row too wide (an off-by-one in `PRECEDING`)", k: /preceding|frame|off.by.one|window|one too many|\d/i },
+    { id: "gt", re: /([\w)])\s*>\s*(?![=>])/, to: "$1 >= ", what: "`>` became `>=`, so rows exactly equal to the limit are now included", k: />=|>|equal|boundary|inclusive|strict|tie|same/i },
+    { id: "lt", re: /([\w)])\s*<\s*(?![=>])/, to: "$1 <= ", what: "`<` became `<=`, so rows exactly equal to the limit are now included", k: /<=|<|equal|boundary|inclusive|strict|same/i },
+    { id: "desc", re: /\bDESC\b/i, to: "ASC", what: "a sort direction was flipped (`DESC` became `ASC`), so it picks the wrong end", k: /desc|asc|order|direction|lowest|highest|smallest|largest|reverse/i },
+    { id: "max-min", re: /\bMAX\s*\(/i, to: "MIN(", what: "`MAX(` became `MIN(`", k: /max|min/i },
+    { id: "lag-lead", re: /\bLAG\s*\(/i, to: "LEAD(", what: "`LAG` became `LEAD`, so it looks at the next row instead of the previous one", k: /lag|lead|previous|next/i },
+    { id: "lead-lag", re: /\bLEAD\s*\(/i, to: "LAG(", what: "`LEAD` became `LAG`, so it looks at the previous row instead of the next one", k: /lag|lead|previous|next/i },
+    { id: "sum-case", re: /\bSUM\s*\(\s*CASE\b/i, to: "COUNT(CASE", what: "`SUM(CASE … THEN 1 ELSE 0 END)` became `COUNT(…)`, which counts the zeros too (COUNT counts every non-NULL value)", k: /count|sum|zero|0|non.?null/i },
+    { id: "not-in", re: /\bNOT\s+IN\b/i, to: "IN", what: "`NOT IN` became `IN`, the exact opposite set", k: /not in|\bin\b|opposite/i },
+    { id: "interval", re: /\bINTERVAL\s+'(\d+)/i, to: (m, n) => `INTERVAL '${+n + 1}`, what: "the INTERVAL is one unit too long (an off-by-one in the date gap)", k: /interval|day|off.by.one|gap|date|\d/i },
+    { id: "plus-one", re: /([\w)])\s*\+\s*1\b(?!\.)/, to: "$1 + 2", what: "a `+ 1` became `+ 2` (an off-by-one in the comparison)", k: /\+ ?1|\+ ?2|off.by.one|one|consecutive|next/i },
+    { id: "and-or", re: /(\bWHERE\b[^;]*?)\bAND\b/i, to: "$1OR", what: "an `AND` in WHERE became `OR`, so rows meeting only one condition slip in", k: /\band\b|\bor\b|both|either/i },
+    { id: "having-gt", re: /\bHAVING\s+([^><=]+?)>\s*(\d+)/i, to: (m, a, n) => `HAVING ${a}>= ${n}`, what: "the HAVING threshold `>` became `>=`, so groups exactly at the limit slip in", k: />=|>|equal|boundary|threshold|having/i },
+  ];
+  function mutants(sql) {
+    const out = [];
+    MUTATIONS.forEach((m) => {
+      if (!m.re.test(sql)) return;
+      const bug = sql.replace(m.re, m.to);
+      if (bug !== sql && !out.some((x) => x.sql === bug)) out.push({ id: m.id, sql: bug, what: m.what });
+    });
+    return out;
+  }
+  const mutationKey = (id) => (MUTATIONS.find((m) => m.id === id) || {}).k;
+  // the mutants that really break (checked like a learner's query), subtle ones first
+  async function bugPuzzles(args) {
+    const { id, refs, seed } = args;
+    if (!seed || !refs || !refs.length) return { list: [] };
+    const list = [];
+    for (const m of mutants(refs[0]).slice(0, 8)) {
+      const r = await check({ id, sql: m.sql, refs, seed, task: args.task || "" });
+      if (!r.ran || r.error || r.ok) continue;
+      const bad = (r.variants || []).filter((v) => !v.ok);
+      list.push({ id: m.id, sql: m.sql, what: m.what, subtle: !!r.base.ok, breaks: r.base.ok ? (bad[0] ? bad[0].label : "an edge case") : "the sample data itself",
+        example: r.base.ok ? r.example || null : { label: "the sample data", data: null, mine: r.base.mine, expect: r.base.expect } });
+    }
+    list.sort((a, b) => b.subtle - a.subtle);
+    return { list };
+  }
+
   /* ---------------- the full check ---------------- */
   // args: { id, sql, refs: [postgres sql...], seed, task }
   async function check(args) {
@@ -504,7 +563,7 @@ SET search_path TO public, compat;`;
     return L.join("\n");
   }
 
-  const api = { check, expected, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _cache: cache };
+  const api = { check, expected, mutants, bugPuzzles, mutationKey, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _cache: cache };
   root.SQLM_CHECK = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

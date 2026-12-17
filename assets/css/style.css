@@ -486,6 +486,22 @@ body.coach-open .timer { right: 458px; }
 .cvar { list-style: none; padding: 0; margin: 4px 0; }
 .cm-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .cm-acts .btn.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); opacity: 1; }
+.cm-acts .btn.right, .cm-acts .btn.right:disabled { border-color: var(--easy); background: var(--easy-bg); color: var(--easy); opacity: 1; }
+.cm-acts .btn.wrong, .cm-acts .btn.wrong:disabled { border-color: var(--hard); background: var(--hard-bg); color: var(--hard); opacity: 1; text-decoration: line-through; }
+.coach-timer { margin-left: auto; font: 600 12.5px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding: 5px 8px; border-radius: 7px; border: 1px solid var(--border); color: var(--text); background: var(--surface); }
+.coach-timer:not([hidden]) + .coach-level { margin-left: 0; }
+.coach-timer.warn { color: var(--medium); background: var(--medium-bg); border-color: currentColor; }
+.coach-timer.over { color: var(--hard); background: var(--hard-bg); border-color: currentColor; }
+.coach-timer.done.over, .coach-timer.done.warn { animation: none; }
+.coach-timer.done:not(.over):not(.warn) { color: var(--easy); background: var(--easy-bg); border-color: currentColor; }
+.cprof-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; margin: 10px 0 4px; }
+.cprof-stats > div { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; display: grid; gap: 2px; }
+.cprof-stats b { font-size: 20px; }
+.cprof-stats span { font-size: 12px; color: var(--muted); }
+.cdlg h4 { margin: 14px 0 6px; font-size: 14px; }
+.cprof-weak { padding-left: 18px; display: grid; gap: 10px; }
+.cprof-weak li > div { font-size: 13px; margin-top: 2px; }
+.cprof-links { color: var(--muted); }
 .cm-tbl { margin: 8px 0 0; min-width: 0; }
 .cm-tbl figcaption { font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 3px; }
 .cm-tbl .tw { overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
