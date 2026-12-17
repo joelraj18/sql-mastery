@@ -61,7 +61,8 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     reference solution on the sample data *and* on generated edge-case data (duplicates, ties, NULLs, empty
     tables, and **boundary data** built from the solution's own comparisons: a value exactly on
     `area >= 3000000`, both ends of a `BETWEEN`, a string exactly N long for `CHAR_LENGTH(x) > N`, equal values
-    for `w1.temperature > w2.temperature`; each is kept only if flipping `>`/`>=` changes the answer, so a
+    for `w1.temperature > w2.temperature`, a row where `x + y` equals `z`, two events exactly
+    `INTERVAL '10 minutes'` apart within the same `LAG` partition; each is kept only if flipping `>`/`>=` changes the answer, so a
     `>` vs `>=` slip can't pass as correct; likewise a tie for the top value *inside one group* of a
     `RANK() OVER (PARTITION BY …)`, kept only if `ROW_NUMBER()` would answer differently, or a tie on the
     first of several window sort keys so the next one has to break it). Edge cases that would only test a

@@ -400,6 +400,10 @@ SET search_path TO public, compat;`;
     const LIT = "('(?:[^']|'')*'|-?\\d+(?:\\.\\d+)?)";
     const where = (col) => { const r = []; seed.tables.forEach((t, ti) => t.cols.forEach(([cn, ty], ci) => { if (cn.toLowerCase() === col.toLowerCase() && t.rows.length) r.push({ t, ti, ci, ty }); })); return r; };
     const dateOf = (v) => Date.parse(String(v).replace(" ", "T"));
+    // date arithmetic in UTC (timestamps here have no zone, so no daylight-saving jumps)
+    const pad2 = (x) => String(x).padStart(2, "0");
+    const utc = (v) => { const x = String(v).replace(" ", "T"); return new Date(x.length === 10 ? x + "T00:00:00Z" : x + "Z"); };
+    const fmt = (d, ty) => { const day = `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`; return ty === "date" ? day : `${day} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`; };
     // each candidate carries `flip`: the reference with this one comparison loosened/tightened; it only
     // counts if the flipped query answers differently on it (checked in validVariants)
     const FL = { ">=": ">", ">": ">=", "<=": "<", "<": "<=", "=": "<>" };
@@ -470,13 +474,7 @@ SET search_path TO public, compat;`;
         t.rows.forEach((r, k) => { if (r[ci] === null) return; const key = JSON.stringify(pc.map((x) => r[x])); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(k); });
         const cmpv = (a, b) => (ty === "date" || ty === "ts" ? dateOf(a) - dateOf(b) : a - b) * (desc ? -1 : 1);
         let n = 0;
-        const pad = (x) => String(x).padStart(2, "0");
-        const better = (v) => { // a value that sorts just before v
-          if (NUMT.has(ty)) return desc ? +v + 1 : +v - 1;
-          const d = new Date(dateOf(v) + (desc ? 1 : -1) * 86400000);
-          const day = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-          return ty === "date" ? day : `${day} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-        };
+        const better = (v) => (NUMT.has(ty) ? (desc ? +v + 1 : +v - 1) : fmt(new Date(utc(v).getTime() + (desc ? 1 : -1) * 864e5), ty)); // sorts just before v
         for (const ks of groups.values()) {
           if (n >= 3) break;
           const sorted = ks.slice().sort((a, b) => cmpv(t.rows[a][ci], t.rows[b][ci]));
@@ -489,6 +487,45 @@ SET search_path TO public, compat;`;
           const [top, second] = sorted;
           push("tie", `a tie for the ${keys.length > 1 ? "first" : "top"} ${t.cols[ci][0]}${pc.length ? ` within one ${parts.join(" + ")}` : ""} (${t.name})${tail}`, ti, (sd) => { sd.tables[ti].rows[second][ci] = sd.tables[ti].rows[top][ci]; }, fl, g + ":" + n++);
         }
+      });
+    }
+    // a + b > c (triangle-style): one row where the sum lands exactly on c
+    const sum = /(?:\b\w+\.)?\b([A-Za-z_]\w*)\s*\+\s*(?:\w+\.)?([A-Za-z_]\w*)\s*(>=|<=|>|<)\s*(?:\w+\.)?([A-Za-z_]\w*)\b(?!\s*[(.+\-*\/])/g;
+    while ((m = sum.exec(src))) {
+      const g = gid++, op = m[3], fl = flipAt(m, m[0].lastIndexOf(op, m[0].length - m[4].length), op);
+      seed.tables.forEach((t, ti) => {
+        const ix = [m[1], m[2], m[4]].map((n) => t.cols.findIndex((c) => c[0].toLowerCase() === n.toLowerCase()));
+        if (ix.some((x) => x < 0 || !NUMT.has(t.cols[x][1]))) return;
+        const [a, b, c] = ix;
+        t.rows.map((r, k) => [k, r[a] === null || r[b] === null || r[c] === null ? Infinity : Math.abs(+r[a] + +r[b] - +r[c])])
+          .filter((x) => x[1] > 0 && x[1] < Infinity).sort((x, y) => x[1] - y[1]).slice(0, 3)
+          .forEach(([k], n) => push("boundary", `${t.cols[a][0]} + ${t.cols[b][0]} is exactly ${t.cols[c][0]} in one ${t.name} row (the edge of ${op})`, ti, (sd) => { const r = sd.tables[ti].rows[k]; r[c] = +r[a] + +r[b]; }, fl, g + ":" + n));
+      });
+    }
+    // t2 - t1 <= INTERVAL 'n unit': two events exactly n units apart (within the same LAG/LEAD partition)
+    const ivl = /(?:\b\w+\.)?\b([A-Za-z_]\w*)\s*-\s*(?:\w+\.)?([A-Za-z_]\w*)\s*(>=|<=|>|<)\s*INTERVAL\s*'\s*(\d+)\s*(second|minute|hour|day|week|month)s?\s*'/gi;
+    while ((m = ivl.exec(src))) {
+      const g = gid++, op = m[3], n = +m[4], unit = m[5].toLowerCase();
+      const fl = flipAt(m, m[0].indexOf(op, m[1].length + 1), op);
+      const addU = (v) => { const d = utc(v); if (unit === "month") d.setUTCMonth(d.getUTCMonth() + n); else d.setTime(d.getTime() + n * { second: 1e3, minute: 6e4, hour: 36e5, day: 864e5, week: 6048e5 }[unit]); return d; };
+      where(m[1]).forEach(({ t, ti, ci, ty }) => {
+        if (ty !== "ts" && ty !== "date") return;
+        const col = t.cols[ci][0];
+        const pm = new RegExp(`\\b(?:LAG|LEAD)\\s*\\(\\s*(?:\\w+\\.)?${col}\\b[^()]*\\)\\s*OVER\\s*\\(\\s*PARTITION\\s+BY\\s+([^()]*?)\\s+ORDER\\s+BY`, "i").exec(src);
+        const pc = pm ? pm[1].split(",").map((x) => t.cols.findIndex((c) => c[0].toLowerCase() === x.trim().replace(/^\w+\./, "").toLowerCase())) : [];
+        if (pc.some((x) => x < 0)) return;
+        const groups = new Map();
+        t.rows.forEach((r, k) => { if (r[ci] === null) return; const key = JSON.stringify(pc.map((x) => r[x])); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(k); });
+        const pairs = [];
+        for (const ks of groups.values()) {
+          const sorted = ks.slice().sort((a, b) => dateOf(t.rows[a][ci]) - dateOf(t.rows[b][ci]));
+          for (let i = 1; i < sorted.length; i++) {
+            const want = addU(t.rows[sorted[i - 1]][ci]).getTime(), have = utc(t.rows[sorted[i]][ci]).getTime();
+            if (want !== have) pairs.push([sorted[i - 1], sorted[i], Math.abs(want - have)]);
+          }
+        }
+        pairs.sort((a, b) => a[2] - b[2]).slice(0, 3).forEach(([i0, i1], k) =>
+          push("boundary", `two ${t.name} rows are exactly ${n} ${unit}${n > 1 ? "s" : ""} apart${pc.length ? " (same " + pm[1].trim() + ")" : ""}: the edge of ${op}`, ti, (sd) => { sd.tables[ti].rows[i1][ci] = fmt(addU(sd.tables[ti].rows[i0][ci]), ty); }, fl, g + ":" + k));
       });
     }
     // column vs column on a numeric measure: make every value equal
