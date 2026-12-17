@@ -55,6 +55,54 @@ SET search_path TO public, compat;`;
     out.push(text.slice(a).trim());
     return out;
   }
+  // end of a clause list starting at i (masked text): a closing paren, ; or the next clause keyword at depth 0
+  function clauseEnd(m, i, stop) {
+    let d = 0;
+    const kw = stop || /^(LIMIT|OFFSET|FETCH|UNION|INTERSECT|EXCEPT|ROWS|RANGE|GROUPS|WINDOW|FOR|HAVING|ORDER|SELECT|FROM|WHERE|QUALIFY)\b/i;
+    for (let j = i; j < m.length; j++) {
+      const c = m[j];
+      if (c === "(") d++;
+      else if (c === ")") { if (d === 0) return j; d--; }
+      else if (c === ";" && d === 0) return j;
+      else if (d === 0 && /\w/.test(c) && !/\w/.test(m[j - 1] || "") && kw.test(m.slice(j, j + 9))) return j;
+    }
+    return m.length;
+  }
+  // the same query with NULLs sorted the other way round in every ORDER BY (MySQL / SQL Server order:
+  // NULLs first ascending, last descending): an answer that changes depends on the database
+  function nullsFlip(sql) {
+    const m = maskQ(sql), at = [];
+    const re = /\bORDER\s+BY\b/gi;
+    let x;
+    while ((x = re.exec(m))) {
+      const a = x.index + x[0].length, e = clauseEnd(m, a);
+      let d = 0, st = a;
+      for (let j = a; j <= e; j++) {
+        const c = j < e ? m[j] : ",";
+        if (c === "(") d++; else if (c === ")") d--;
+        else if (c === "," && d === 0) {
+          const item = m.slice(st, j);
+          if (!/\bNULLS\s+(FIRST|LAST)\s*$/i.test(item) && item.trim()) at.push([st + item.replace(/\s+$/, "").length, /\bDESC\s*$/i.test(item) ? " NULLS LAST" : " NULLS FIRST"]);
+          st = j + 1;
+        }
+      }
+    }
+    at.sort((p, q) => q[0] - p[0]);
+    let out = sql;
+    for (const [i, t] of at) out = out.slice(0, i) + t + out.slice(i);
+    return out;
+  }
+  // columns the query groups or partitions by
+  function groupCols(sql) {
+    const m = maskQ(sql), out = new Set();
+    const re = /\b(GROUP|PARTITION)\s+BY\b/gi;
+    let x;
+    while ((x = re.exec(m))) {
+      const a = x.index + x[0].length, e = clauseEnd(m, a);
+      (sql.slice(a, e).match(/[A-Za-z_]\w*/g) || []).forEach((w) => out.add(w.toLowerCase()));
+    }
+    return out;
+  }
   // rewrite every NAME( … ) call, innermost/rightmost first; fn(args, inner) returns the replacement or null to keep it
   function calls(s, name, fn) {
     const re = new RegExp("(^|[^\\w.\"])(" + name + ")\\s*\\(", "gi");
@@ -394,12 +442,27 @@ SET search_path TO public, compat;`;
         near(t, ci, (v) => Math.abs(String(v).length - n)).forEach((j, k) => push("boundary", `${t.name}.${t.cols[ci][0]} is exactly ${n} characters long in one row (the edge of ${op})`, ti, (sd) => { const v = String(sd.tables[ti].rows[j][ci]); sd.tables[ti].rows[j][ci] = (v + "x".repeat(n)).slice(0, n); }, fl, g + ":" + k));
       });
     }
-    // a tie for the top value inside one partition of RANK()/DENSE_RANK() (ROW_NUMBER would drop one)
-    const rk = /\b(RANK|DENSE_RANK)\s*\(\s*\)\s*OVER\s*\(\s*(?:PARTITION\s+BY\s+([^()]*?)\s+)?ORDER\s+BY\s+(?:\w+\.)?([A-Za-z_]\w*)(\s+(?:ASC|DESC))?\s*\)/gi;
+    // a tie inside one partition of a ranking window: RANK()/DENSE_RANK() on one key (ROW_NUMBER would
+    // drop a tied row), or a tie on the first of several keys (the next key has to break it)
+    const rk = /\b(ROW_NUMBER|RANK|DENSE_RANK)\s*\(\s*\)\s*OVER\s*\(\s*(?:PARTITION\s+BY\s+([^()]*?)\s+)?ORDER\s+BY\s+([^()]*?)\s*\)/gi;
     while ((m = rk.exec(src))) {
-      const fl = src.slice(0, m.index) + "ROW_NUMBER" + src.slice(m.index + m[1].length), desc = /DESC/i.test(m[4] || ""), g = "rk" + gid++;
+      const keys = m[3].split(","), k0 = /^\s*(?:\w+\.)?([A-Za-z_]\w*)(\s+(?:ASC|DESC))?\s*$/i.exec(keys[0]);
+      if (!k0 || (keys.length === 1 && /^ROW_NUMBER$/i.test(m[1]))) continue;
+      let fl, tail = "", fl0 = null;
+      if (keys.length === 1) fl = src.slice(0, m.index) + "ROW_NUMBER" + src.slice(m.index + m[1].length);
+      else {
+        const k1 = keys[1], k1at = m.index + m[0].indexOf(m[3]) + keys[0].length + 1, k1t = k1.replace(/\s+$/, "");
+        const tog = /\bDESC$/i.test(k1t) ? k1t.replace(/\s*\bDESC$/i, "") : /\bASC$/i.test(k1t) ? k1t.replace(/\bASC$/i, "DESC") : k1t + " DESC";
+        fl = src.slice(0, k1at) + tog + src.slice(k1at + k1t.length);
+        tail = `, so ${k1.trim().replace(/^\w+\./, "").replace(/\s+(ASC|DESC)$/i, "")} has to break it`;
+        // the first key's own direction (when the sample ties it everywhere)
+        const k0at = m.index + m[0].indexOf(m[3]), k0t = keys[0].replace(/\s+$/, "");
+        const tog0 = /\bDESC$/i.test(k0t) ? k0t.replace(/\s*\bDESC$/i, "") : /\bASC$/i.test(k0t) ? k0t.replace(/\bASC$/i, "DESC") : k0t + " DESC";
+        fl0 = src.slice(0, k0at) + tog0 + src.slice(k0at + k0t.length);
+      }
+      const desc = /DESC/i.test(k0[2] || ""), g = "rk" + gid++;
       const parts = (m[2] || "").split(",").map((x) => x.trim().replace(/^\w+\./, "")).filter(Boolean);
-      where(m[3]).forEach(({ t, ti, ci, ty }) => {
+      where(k0[1]).forEach(({ t, ti, ci, ty }) => {
         if (!NUMT.has(ty) && ty !== "date" && ty !== "ts") return;
         const pc = parts.map((pn) => t.cols.findIndex((c) => c[0].toLowerCase() === pn.toLowerCase()));
         if (pc.some((x) => x < 0)) return; // partition column lives in another table: skip
@@ -407,12 +470,24 @@ SET search_path TO public, compat;`;
         t.rows.forEach((r, k) => { if (r[ci] === null) return; const key = JSON.stringify(pc.map((x) => r[x])); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(k); });
         const cmpv = (a, b) => (ty === "date" || ty === "ts" ? dateOf(a) - dateOf(b) : a - b) * (desc ? -1 : 1);
         let n = 0;
+        const pad = (x) => String(x).padStart(2, "0");
+        const better = (v) => { // a value that sorts just before v
+          if (NUMT.has(ty)) return desc ? +v + 1 : +v - 1;
+          const d = new Date(dateOf(v) + (desc ? 1 : -1) * 86400000);
+          const day = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+          return ty === "date" ? day : `${day} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+        };
         for (const ks of groups.values()) {
           if (n >= 3) break;
           const sorted = ks.slice().sort((a, b) => cmpv(t.rows[a][ci], t.rows[b][ci]));
+          if (sorted.length >= 2 && fl0 && cmpv(t.rows[sorted[0]][ci], t.rows[sorted[sorted.length - 1]][ci]) === 0) {
+            const last = sorted[sorted.length - 1], nv = better(t.rows[sorted[0]][ci]);
+            push("tie", `one ${t.name} row has ${desc ? "a later" : "an earlier"} ${t.cols[ci][0]} than the rest of its ${parts.join(" + ") || "rows"}`, ti, (sd) => { sd.tables[ti].rows[last][ci] = nv; }, fl0, g + "d:" + n++);
+            continue;
+          }
           if (sorted.length < 2 || cmpv(t.rows[sorted[0]][ci], t.rows[sorted[1]][ci]) === 0) continue;
           const [top, second] = sorted;
-          push("tie", `a tie for the top ${t.cols[ci][0]}${pc.length ? ` within one ${parts.join(" + ")}` : ""} (${t.name})`, ti, (sd) => { sd.tables[ti].rows[second][ci] = sd.tables[ti].rows[top][ci]; }, fl, g + ":" + n++);
+          push("tie", `a tie for the ${keys.length > 1 ? "first" : "top"} ${t.cols[ci][0]}${pc.length ? ` within one ${parts.join(" + ")}` : ""} (${t.name})${tail}`, ti, (sd) => { sd.tables[ti].rows[second][ci] = sd.tables[ti].rows[top][ci]; }, fl, g + ":" + n++);
         }
       });
     }
@@ -458,7 +533,7 @@ SET search_path TO public, compat;`;
         }
         // a NULL where there was a value
         const j = t.rows.findIndex((r) => r[ci] !== null);
-        if (j >= 0) add("null", `${t.name}.${cn} is NULL in one row`, (s) => { s.tables[ti].rows[j][ci] = null; });
+        if (j >= 0) { add("null", `${t.name}.${cn} is NULL in one row`, (s) => { s.tables[ti].rows[j][ci] = null; }); out[out.length - 1].at = { ti: i, j, col: cn }; }
       });
     });
     return out;
@@ -475,7 +550,7 @@ SET search_path TO public, compat;`;
     const same = [refs[0]];
     for (const r of refs.slice(1)) { const x = await tryRun(seed, r); if (!x.err && S(x.res, base)) same.push(r); }
     refs = same;
-    const good = [];
+    const good = [], nf = nullsFlip(refs[0]), gc = groupCols(refs[0]);
     for (const v of variants(seed, refs[0])) {
       const rs = [];
       let ok = true;
@@ -486,7 +561,18 @@ SET search_path TO public, compat;`;
         if (good.some((x) => x.flip && String(x.group || "").replace(/:\d+$/, "") === g && x.label === v.label)) continue;
         if (v.flip) { const f = await tryRun(v.seed, v.flip); if (!f.err && S(f.res, rs[0])) continue; } // > vs >= gives the same answer here: useless
       }
-      good.push({ ...v, expect: rs[0], changes: !S(rs[0], base) });
+      let alt = null;
+      if (v.kind === "null" && v.at) {
+        // NULLs sorted the other way give another answer: depends on the database, not a fair test
+        if (nf !== refs[0]) { const f = await tryRun(v.seed, nf); if (!f.err && !S(f.res, rs[0])) continue; }
+        // a NULL group key: keeping a NULL group or leaving that row out are both reasonable answers
+        if (gc.has(v.at.col.toLowerCase())) {
+          const sd = clone(v.seed); sd.tables[v.at.ti].rows.splice(v.at.j, 1);
+          const a = await tryRun(sd, refs[0]);
+          if (!a.err && !S(a.res, rs[0])) alt = a.res;
+        }
+      }
+      good.push({ ...v, expect: rs[0], alt, changes: !S(rs[0], base) });
     }
     // boundary data discriminates even when it doesn't change the answer (> vs >= does change it)
     const order = { boundary: 0, tie: 1, null: 2, dup: 3, empty: 4, single: 5 };
@@ -1039,12 +1125,13 @@ SET search_path TO public, compat;`;
     out.sort((a, b) => (a.late ? 1 : 0) - (b.late ? 1 : 0));
     return out.slice(0, max || 60);
   }
+  const matchV = (S, res, v) => S(res, v.expect) || (!!v.alt && S(res, v.alt));
   // fast pass/fail: sample data first (most candidates fail there), then every edge case
   async function passesAll(id, seed, refs, sql, dialect) {
     const S = LAB().sameResult, V = await validVariants(id, seed, refs, 12);
     const mine = await runMine(seed, sql, dialect);
     if (mine.err || !S(mine.res, V.base)) return false;
-    for (const v of V.list) { const r = await runMine(v.seed, mine.sql, null, mine.compat); if (r.err || !S(r.res, v.expect)) return false; }
+    for (const v of V.list) { const r = await runMine(v.seed, mine.sql, null, mine.compat); if (r.err || !matchV(S, r.res, v)) return false; }
     return true;
   }
   async function oneFix(args) {
@@ -1096,7 +1183,7 @@ SET search_path TO public, compat;`;
     out.variants = [];
     for (const v of V.list) {
       const r = await runMine(v.seed, mine.sql, null, mine.compat);
-      const ok = !r.err && S(r.res, v.expect);
+      const ok = !r.err && matchV(S, r.res, v);
       out.variants.push({ kind: v.kind, label: v.label, ok, err: r.err || null, mineRows: r.res ? r.res.rows.length : null, expRows: v.expect.rows.length });
       if (!ok && !out.example) {
         const t = v.seed.tables[v.table];
@@ -1176,7 +1263,7 @@ SET search_path TO public, compat;`;
     return L.join("\n");
   }
 
-  const api = { check, expected, journey, extraTrace, valueDiff, mutants, bugPuzzles, mutationKey, repairs, oneFix, REPAIRS, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _mysqlDiv: mysqlDiv, _cache: cache };
+  const api = { check, expected, journey, extraTrace, valueDiff, mutants, bugPuzzles, mutationKey, repairs, oneFix, REPAIRS, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _mysqlDiv: mysqlDiv, _nullsFlip: nullsFlip, _groupCols: groupCols, _cache: cache };
   root.SQLM_CHECK = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
