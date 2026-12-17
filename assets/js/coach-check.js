@@ -336,7 +336,14 @@ SET search_path TO public, compat;`;
     condTexts(s).forEach(({ kw, text }) => {
       if (kw === "HAVING") return;
       const f = /\b(YEAR|MONTH|DAY|EXTRACT|DATE|LOWER|UPPER|TRIM|SUBSTR|SUBSTRING|CAST|DATE_TRUNC|DATE_FORMAT|TO_CHAR|COALESCE|IFNULL)\s*\(\s*(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)\b(?!\s*\()/i.exec(text);
-      if (f && !/^(SELECT)$/i.test(f[2])) add("sargable", `\`${f[1].toUpperCase()}(${f[2]} …)\` in ${kw} wraps the column in a function, so a plain index on \`${f[2]}\` can't be used (the condition isn't "sargable"). When you can, compare the bare column with a range, e.g. \`${f[2]} >= '2024-01-01' AND ${f[2]} < '2025-01-01'\`.`);
+      if (f && !/^(SELECT)$/i.test(f[2])) {
+        const fn = f[1].toUpperCase(), c = f[2];
+        const fix = /^(LOWER|UPPER|TRIM)$/.test(fn) ? `Store the value already normalised, or add an expression index: \`CREATE INDEX ON t (${fn}(${c}))\`.`
+          : /^(COALESCE|IFNULL)$/.test(fn) ? `Spell it out instead: \`(${c} = x OR ${c} IS NULL)\` can use an index on \`${c}\`.`
+          : /^(SUBSTR|SUBSTRING)$/.test(fn) ? `For a prefix, \`${c} LIKE 'abc%'\` can use an index; a substring in the middle can't.`
+          : `Compare the bare column with a range instead, e.g. \`${c} >= '2024-01-01' AND ${c} < '2025-01-01'\`.`;
+        add("sargable", `\`${fn}(${c} …)\` in ${kw} wraps the column in a function, so a plain index on \`${c}\` can't be used (the condition isn't "sargable"). ${fix} On small tables or in a one-off query this is fine; say the trade-off out loud.`);
+      }
       else if (/[A-Za-z_]\w*\s*::\s*\w+\s*(=|<|>|<=|>=)/.test(text)) add("sargable", "Casting a column (`col::type`) inside a condition stops an index on it from being used. Cast the constant instead.");
       if (kw === "ON" && /\bOR\b/i.test(text)) add("or-join", "`OR` inside a JOIN's ON stops PostgreSQL from using a hash or merge join, so it may compare every pair of rows. Two joins combined with UNION ALL are often faster.");
     });

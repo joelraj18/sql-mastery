@@ -7,7 +7,8 @@ self.onmessage = async (e) => {
   try {
     const C = self.SQLM_CHECK;
     let r;
-    if (args && args.op === "expected") r = await C.expected(args);
+    if (args && args.op === "warm") r = await self.SQLM_LAB.withData(null, async () => ({ ready: true }));
+    else if (args && args.op === "expected") r = await C.expected(args);
     else {
       r = await C.check(args);
       r.facts = C.factsText(r);

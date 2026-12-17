@@ -228,27 +228,44 @@
   }
 
   /* ---------------- query checks (killable worker) ---------------- */
-  let ckWorker = null, ckSeq = 0;
+  // The worker first downloads and starts PGlite (a few MB, slow on a weak
+  // connection). That start-up gets a long, separate timeout, so a slow
+  // download is never reported as "your query ran too long".
+  let ckWorker = null, ckSeq = 0, ckReady = null;
   const ckWait = new Map();
   function ckW() {
     if (ckWorker) return ckWorker;
     ckWorker = new Worker(new URL("workers/check-worker.js", BASE));
     ckWorker.onmessage = (e) => { const d = e.data || {}, w = ckWait.get(d.id); if (!w) return; ckWait.delete(d.id); clearTimeout(w.t); d.ok ? w.resolve(d.r) : w.reject(new Error(d.err)); };
-    ckWorker.onerror = (e) => { ckWait.forEach((w) => w.reject(new Error(e.message || "Checker crashed"))); ckWait.clear(); ckWorker = null; };
+    ckWorker.onerror = (e) => { ckWait.forEach((w) => { clearTimeout(w.t); w.reject(new Error(e.message || "Checker crashed")); }); ckWait.clear(); ckWorker = null; ckReady = null; };
     return ckWorker;
   }
-  function check(args, timeoutMs = 12000) {
+  function post(args, timeoutMs, onTimeout) {
     return new Promise((resolve, reject) => {
       const id = ++ckSeq;
       const t = setTimeout(() => {
         ckWait.delete(id);
-        if (ckWorker) { ckWorker.terminate(); ckWorker = null; }
-        const r = { ran: true, timeout: true, lint: [], error: `The query ran for over ${Math.round(timeoutMs / 1000)} s and was stopped.`, errorHelp: "Usually a recursive CTE with no stop condition, or a join with a missing ON (a cross join that explodes)." };
-        r.facts = `Running the learner's query TIMED OUT (over ${Math.round(timeoutMs / 1000)} s). Likely a recursive CTE without a stop condition or a missing join condition.`;
-        resolve(r);
+        if (ckWorker) { ckWorker.terminate(); ckWorker = null; ckReady = null; }
+        onTimeout(resolve, reject);
       }, timeoutMs);
       ckWait.set(id, { resolve, reject, t });
       ckW().postMessage({ id, args });
+    });
+  }
+  // start the checker's PostgreSQL in the background (called when the chat opens)
+  function warmCheck() {
+    if (!ckReady) {
+      ckReady = post({ op: "warm" }, 90000, (res, rej) => rej(new Error("The in-browser PostgreSQL didn't start within 90 s. Check your connection and try again.")));
+      ckReady.catch(() => { ckReady = null; });
+    }
+    return ckReady;
+  }
+  async function check(args, timeoutMs = 12000) {
+    await warmCheck();
+    return post(args, timeoutMs, (resolve) => {
+      const r = { ran: true, timeout: true, lint: [], error: `The query ran for over ${Math.round(timeoutMs / 1000)} s and was stopped.`, errorHelp: "Usually a recursive CTE with no stop condition, or a join with a missing ON (a cross join that explodes)." };
+      r.facts = `Running the learner's query TIMED OUT (over ${Math.round(timeoutMs / 1000)} s). Likely a recursive CTE without a stop condition or a missing join condition.`;
+      resolve(r);
     });
   }
 
@@ -262,5 +279,5 @@
   async function persist() { try { return navigator.storage && navigator.storage.persist ? await navigator.storage.persist() : false; } catch (e) { return false; } }
 
   // tests can swap in a fake engine: window.SQLM_COACH_ENGINE = { load, chat, stop, isCached }
-  window.SQLM_AI = { gpu, llm, asr, record, check, storage, persist, fixSQLWords, cleanReply, MODELS, WHISPER, BASE };
+  window.SQLM_AI = { gpu, llm, asr, record, check, warmCheck, storage, persist, fixSQLWords, cleanReply, MODELS, WHISPER, BASE };
 })();

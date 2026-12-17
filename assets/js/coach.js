@@ -164,7 +164,7 @@
     const budget = 3300 - est(sys) - 700; // leave room for the reply
     const turns = [];
     let used = 0, dropped = false;
-    const msgs = room.msgs.filter((m) => m.r === "user" || m.r === "assistant" || m.r === "check");
+    const msgs = room.msgs.filter((m) => !m.ui && (m.r === "user" || m.r === "assistant" || m.r === "check"));
     let lastFactsKept = false;
     for (let i = msgs.length - 1; i >= 0; i--) {
       const m = msgs[i];
@@ -222,7 +222,7 @@
     // "LEFT JOIN" shouldn't also count as "JOIN": drop matches inside a longer one
     return hits.filter((h) => !hits.some((o) => o !== h && o.a <= h.a && o.b >= h.b && o.b - o.a > h.b - h.a)).sort((x, y) => x.a - y.a).map((h) => h.g);
   }
-  const isTermQ = (text) => TERM_Q.test(text) && (/\?\s*$/.test(text) || text.length < 90) && termsIn(text).length > 0 && !extractSQL(text);
+  const isTermQ = (text) => TERM_Q.test(text) && !/\bmy (query|approach|solution|code|answer|sql)\b/i.test(text) && (/\?\s*$/.test(text) || text.length < 90) && termsIn(text).length > 0 && !extractSQL(text);
   function selfJoin(sql) {
     const names = [...sql.matchAll(/\b(?:FROM|JOIN)\s+([A-Za-z_]\w*)/gi)].map((m) => m[1].toLowerCase());
     return names.some((n, i) => names.indexOf(n) !== i);
@@ -349,7 +349,8 @@
     const checks = room.msgs.filter((m) => m.r === "check");
     const firstOk = checks.findIndex((m) => m.check && m.check.ok);
     const hints = room.msgs.filter((m) => m.r === "user" && /^hint/.test(m.intent || "")).length;
-    const sol = room.msgs.some((m) => m.intent === "solution");
+    const okAt = firstOk < 0 ? Infinity : checks[firstOk].at;
+    const sol = room.msgs.some((m) => m.intent === "solution" && m.at < okAt);
     let mins = null;
     if (room.ivStart) { const ok = checks.find((m) => m.at >= room.ivStart && m.check && m.check.ok); if (ok) mins = (ok.at - room.ivStart) / 60000; }
     return { attempts: checks.length, firstOk: firstOk < 0 ? null : firstOk + 1, hints, sol, mins };
@@ -358,7 +359,7 @@
     const st = stats(room), L = [];
     L.push(`Attempts: ${st.attempts}${st.firstOk ? ` (correct on #${st.firstOk})` : ""}`);
     L.push(`hints: ${st.hints}`);
-    if (st.sol) L.push("solution viewed");
+    if (st.sol) L.push("solution viewed before solving");
     if (st.mins != null) { const t = TARGET_MIN[p.diff] || 12; L.push(`time to a correct query: ${st.mins.toFixed(1)} min (interview target ≤ ${t} min for ${p.diff})`); }
     const bar = lvl() === "expert" ? (st.firstOk === 1 && !st.hints && !st.sol ? "\n**Expert bar met:** correct on the first try with no hints." : "\n**Expert bar:** correct on the first check, no hints, explained out loud.") : "";
     return `**Your stats:** ${L.join(" · ")}${bar}`;
@@ -521,13 +522,14 @@
     if (intent === "alt") return offlineAlt(p, room);
     if (intent === "follow") return offlineFollow(p, room);
     if (intent === "tradeoffs") return offlineTradeoffs(p);
+    if (intent && /^hint/.test(intent)) return (room.mode === "interviewer" ? "**Interviewer:** Sure, here's a nudge. Talk me through how it changes your plan.\n\n" : "") + offlineHint(p, room);
     if (room.mode === "interviewer" || /^iv-/.test(intent || "")) {
       const r = offlineInterview(p, room, text, intent);
       return check ? `${nextAfterCheck(p, check)}\n\n${r}` : r;
     }
-    if (intent && /^hint/.test(intent)) return offlineHint(p, room);
     if (intent === "edges") return offlineEdges(p);
     if (intent === "score") return offlineScore(p, room);
+    if (check && !intent) return nextAfterCheck(p, check);
     if (room.mode === "talk" || ["script", "opening", "stuck", "rewrite"].includes(intent)) {
       if (intent === "rewrite" || (room.mode === "talk" && text && !intent)) return `${offlineApproach(p, text)}\n\n${offlineTalk(p, "script")}`;
       return offlineTalk(p, intent === "opening" ? "opening" : intent === "stuck" ? "stuck" : "script");
@@ -571,7 +573,7 @@
      ===================================================================== */
   function mdToHTML(src) {
     const blocks = [];
-    const keep = (code, lang) => { blocks.push({ code: code.replace(/\n+$/, ""), eg: lang === "eg" }); return `\u0000${blocks.length - 1}\u0000`; };
+    const keep = (code, lang) => { blocks.push({ code: code.replace(/\n+$/, ""), eg: lang === "eg", spoiler: lang === "spoiler" }); return `\u0000${blocks.length - 1}\u0000`; };
     let s = String(src || "")
       // fenced blocks need a newline after the opening fence (an unclosed one runs to the end while streaming)
       .replace(/```[ \t]*(\w+)?[ \t]*\n([\s\S]*?)(?:\n?[ \t]*```|$)/g, (m, lang, code) => "\n" + keep(code, lang) + "\n")
@@ -595,9 +597,11 @@
     }
     close();
     return out.join("").replace(/<p>\u0000(\d+)\u0000<\/p>|\u0000(\d+)\u0000/g, (m, a, b) => {
-      const { code, eg } = blocks[a != null ? a : b];
+      const { code, eg, spoiler } = blocks[a != null ? a : b];
       if (eg) return `<div class="cm-code eg"><pre class="sql">${hl(code)}</pre></div>`;
-      return `<div class="cm-code"><pre class="sql">${hl(code)}</pre><div class="cm-code-act"><button type="button" class="btn small ghost" data-cm="copy">Copy</button><button type="button" class="btn small ghost" data-cm="try">Put in Try it</button><button type="button" class="btn small ghost" data-cm="check">Check this</button></div></div>`;
+      const box = `<div class="cm-code"><pre class="sql">${hl(code)}</pre><div class="cm-code-act">`;
+      if (spoiler) return `<details class="cm-spoiler"><summary>This looks like the full solution. Show it anyway?</summary>${box}<button type="button" class="btn small ghost" data-cm="copy">Copy</button><button type="button" class="btn small ghost" data-cm="try">Put in Try it</button><button type="button" class="btn small ghost" data-cm="check">Check this</button></div></div></details>`;
+      return `${box}<button type="button" class="btn small ghost" data-cm="copy">Copy</button><button type="button" class="btn small ghost" data-cm="try">Put in Try it</button><button type="button" class="btn small ghost" data-cm="check">Check this</button></div></div>`;
     });
   }
   const plain = (s) => String(s || "").replace(/```[\s\S]*?(```|$)/g, " (code on screen) ").replace(/[*`#_>]/g, "").replace(/\s+/g, " ").trim();
@@ -706,6 +710,7 @@
     if (!opts.noFocus) setTimeout(() => ta.focus(), 30);
     if (!room.msgs.length) welcome();
     prewarm();
+    if (AI().warmCheck) AI().warmCheck().catch(() => { /* reported on the first check */ });
   }
   function close() {
     if (!root) return;
@@ -729,7 +734,7 @@
       ai === "none" ? "\n_Your browser can't run the AI model (no WebGPU), so I'm the built-in offline coach. Voice still works._" : "",
     ];
     if (!level) lines.push("\n**How much SQL do you know?** I'll adjust how I explain things (change it any time with **Level** at the top).");
-    addMsg({ r: "assistant", t: lines.join("\n"), local: true, acts: level ? null : LEVEL_ACTS }, false);
+    addMsg({ r: "assistant", t: lines.join("\n"), local: true, ui: true, acts: level ? null : LEVEL_ACTS }, false);
   }
   const LEVEL_INTRO = {
     beginner: "**Beginner level.** I'll use plain words, explain every SQL term, show you what the answer should look like and how your query runs step by step. Start with **Explain the problem**.",
@@ -744,7 +749,8 @@
     $("[data-c=level]", root).value = k;
     renderChips();
     root.querySelectorAll('[data-act^="level:"]').forEach((b) => { b.disabled = true; b.classList.toggle("on", b.dataset.act === "level:" + k); });
-    if (changed || !room.msgs.some((m) => m.lvl)) addMsg({ r: "assistant", t: LEVEL_INTRO[k], local: true, lvl: k }, false);
+    renderLog(); // cards show more or less detail per level
+    if (changed || !room.msgs.some((m) => m.lvl)) addMsg({ r: "assistant", t: LEVEL_INTRO[k], local: true, ui: true, lvl: k }, false);
   }
   function renderModes() {
     root.querySelectorAll("[data-mode]").forEach((b) => { const on = b.dataset.mode === room.mode; b.classList.toggle("on", on); b.setAttribute("aria-checked", String(on)); b.tabIndex = on ? 0 : -1; });
@@ -862,7 +868,8 @@
 
   /* ---------------- sending ---------------- */
   async function send(text, opts = {}) {
-    if (busy || !cur) return;
+    if (!cur) return false;
+    if (busy || streaming) { toast("One moment: I'm still answering."); return false; }
     let intent = opts.intent || null;
     text = (text || "").trim();
     if (intent === "solution") return showSolution();
@@ -870,7 +877,7 @@
     if ((intent === "check" || intent === "perf") && !sql) {
       sql = (LS.get("sqlm.try." + cur.id, "") || "").trim();
       if (!sql && intent === "perf") { const lc = lastCheckMsg(); if (lc) sql = lc.sql; }
-      if (!sql) { addMsg({ r: "assistant", t: `There's no query to ${intent === "perf" ? "review" : "check"} yet. Write it in the **Try it** tab (or paste the SQL here), then press **${intent === "perf" ? "Performance review" : "Check my query"}** again.`, local: true }, false); return; }
+      if (!sql) { addMsg({ r: "assistant", t: `There's no query to ${intent === "perf" ? "review" : "check"} yet. Write it in the **Try it** tab (or paste the SQL here), then press **${intent === "perf" ? "Performance review" : "Check my query"}** again.`, local: true, ui: true }, false); return; }
     }
     if (!text && !intent) return;
     // a question about a term ("what's a CTE?") outside the interview
@@ -933,8 +940,7 @@
     const st = aiState();
     if (st !== "ready" && st !== "loading" && st !== "none" && !offlineChosen && !askedDownload) {
       askedDownload = true;
-      const choice = await modelDialog({ fromSend: true });
-      if (choice === "loaded") return aiReply(aiIntent);
+      await modelDialog({ fromSend: true }); // "loaded" falls through to the AI reply below
     }
     if (aiState() === "loading") {
       const el = addMsg({ r: "assistant", t: "Loading the AI model…", local: true }, false);
@@ -967,8 +973,9 @@
     const eng = ENGINE() || AI().llm;
     let raf = 0;
     try {
-      const final = await eng.chat(msgs, { onToken: (t) => { m.t = t; if (!raf) raf = requestAnimationFrame(() => { raf = 0; updateMsgEl(el, m); }); } });
-      m.t = final || m.t || "(no reply)";
+      const asked = lastUserText();
+      const final = await eng.chat(msgs, { onToken: (t) => { m.t = guardSpoilers(cur, t, intent, asked); if (!raf) raf = requestAnimationFrame(() => { raf = 0; updateMsgEl(el, m); }); } });
+      m.t = guardSpoilers(cur, final || m.t || "(no reply)", intent, asked);
     } catch (e) {
       if (/^hint/.test(intent || "")) room.hint = Math.max(0, (room.hint || 1) - 1); // offlineHint counts it again
       m.t = (m.t ? m.t + "\n\n" : "") + `_The model stopped: ${e.message}. Switching to the offline coach for this reply._\n\n` + offlineReply(cur, room, lastUserText(), intent && intent.replace(/\d$/, ""), lastCheck(), ctx);
@@ -981,6 +988,25 @@
       saveRoom(room);
       speak(m.t);
     }
+  }
+  // Hints first: if the model writes (nearly) the whole reference solution
+  // without being asked, fold that code block behind a "show it anyway?".
+  const sqlWords = (q) => new Set((String(q).toLowerCase().replace(/--[^\n]*/g, " ").match(/[a-z_][a-z0-9_]*|\d+|'[^']*'|[<>=!]+/g) || []));
+  function similarity(a, b) {
+    const A = sqlWords(a), B = sqlWords(b);
+    if (!A.size || !B.size) return 0;
+    let n = 0; A.forEach((w) => B.has(w) && n++);
+    return n / Math.max(A.size, B.size);
+  }
+  function guardSpoilers(p, t, intent, asked) {
+    if (intent === "solution" || /\b(solution|answer|full (query|sql)|show me the (query|sql))\b/i.test(asked || "")) return t;
+    const refs = [];
+    Object.values(SOL[p.id] || {}).forEach((list) => (list || []).forEach((x) => refs.push(x.sql)));
+    if (p.sql) refs.push(p.sql);
+    // the learner's own queries aren't spoilers, even when they're right
+    const mine = room.msgs.filter((x) => x.r === "check").map((x) => x.sql);
+    return t.replace(/```[ \t]*(\w+)?[ \t]*\n([\s\S]*?)\n?[ \t]*```/g, (m, lang, code) =>
+      lang !== "eg" && refs.some((r) => similarity(code, r) >= 0.8) && !mine.some((q) => similarity(code, q) >= 0.8) ? "```spoiler\n" + code + "\n```" : m);
   }
   const lastUserText = () => { for (let i = room.msgs.length - 1; i >= 0; i--) if (room.msgs[i].r === "user") return room.msgs[i].t; return ""; };
   const lastCheckMsg = () => { for (let i = room.msgs.length - 1; i >= 0; i--) if (room.msgs[i].r === "check") return room.msgs[i]; return null; };
@@ -1047,7 +1073,7 @@
       const ta = $("#coach-input", root);
       ta.value = (ta.value.trim() ? ta.value.trim() + " " : "") + text.trim();
       ta.dataset.via = "voice";
-      if (autoSend) { const v = ta.value; ta.value = ""; send(v, { via: "voice" }); } else { ta.focus(); autosize(ta); }
+      if (autoSend && !busy && !streaming) { const v = ta.value; ta.value = ""; send(v, { via: "voice" }); } else { ta.focus(); autosize(ta); }
     } catch (e) { micState(""); toast("Transcription failed: " + e.message); }
   }
   function cancelRec() { if (!rec) return; rec.cancel(); rec = null; clearInterval(recTimer); micState(""); }
@@ -1220,11 +1246,19 @@
 
   /* ---------------- misc actions ---------------- */
   function toast(m) { if (APP().toast) APP().toast(m); }
+  const mdTable = (t) => !t || !t.cols ? "" : [`| ${t.cols.join(" | ")} |`, `| ${t.cols.map(() => "---").join(" | ")} |`, ...t.rows.map((r) => `| ${r.map((v) => (v === null ? "NULL" : String(v).replace(/\|/g, "\\|"))).join(" | ")} |`)].join("\n") + (t.more ? `\n\n(+${t.more} more rows)` : "");
   function exportRoom() {
-    const lines = [`# Coach chat: ${cur.title}`, `_${cur.platform} · ${cur.diff} · exported ${new Date().toLocaleString()}_`, ""];
+    const lines = [`# Coach chat: ${cur.title}`, `_${cur.platform} · ${cur.diff} · level: ${lvl()} · exported ${new Date().toLocaleString()}_`, "", statsLine(cur, room).replace(/\n/g, " "), ""];
     room.msgs.forEach((m) => {
-      if (m.r === "check") lines.push(`**Query check:** ${m.check && m.check.ok ? "correct" : "issues found"}\n\n\`\`\`sql\n${m.sql}\n\`\`\`\n${(m.facts || "").split("\n").map((x) => "> " + x).join("\n")}`);
-      else lines.push(`**${m.r === "user" ? "You" : "Coach"}:** ${m.t}`);
+      if (m.ui) return;
+      if (m.r === "check") {
+        lines.push(`**Query check #${m.n || "?"}:** ${m.check && m.check.ok ? "correct" : "issues found"}\n\n\`\`\`sql\n${m.sql}\n\`\`\`\n${(m.facts || "").split("\n").map((x) => "> " + x).join("\n")}`);
+        const b = m.check && m.check.base;
+        if (b && b.mine && !b.ok) lines.push(`\nYours:\n\n${mdTable(b.mine)}\n\nExpected:\n\n${mdTable(b.expect)}`);
+      } else {
+        lines.push(`**${m.r === "user" ? "You" : "Coach"}:** ${m.t}`);
+        (m.tables || []).forEach((t) => lines.push(`\n${t.title ? t.title + ":\n\n" : ""}${mdTable(t)}`));
+      }
       lines.push("");
     });
     const a = document.createElement("a");
@@ -1251,9 +1285,9 @@
     const form = $(".coach-form", root), ta = $("#coach-input", root);
     form.addEventListener("submit", (e) => {
       e.preventDefault();
-      if (streaming) return;
       const v = ta.value, via = ta.dataset.via || "text";
       if (!v.trim()) return;
+      if (busy || streaming) { toast("One moment: I'm still answering. Your message is kept."); return; }
       ta.value = ""; delete ta.dataset.via; autosize(ta);
       send(v, { via });
     });
@@ -1347,7 +1381,7 @@
     room.mode = k; room.iv = 0;
     renderModes(); renderChips(); saveRoom(room);
     const intro = { coach: "**Coach mode.** Tell me how you'd solve it, or press **Check my query**.", interviewer: "**Interviewer mode.** Press **Start the interview** when you're ready. Answer out loud with the mic for real practice.", talk: "**Talk track.** Ask for a script, or explain your approach and I'll rewrite it the way you'd say it in an interview." }[k];
-    addMsg({ r: "assistant", t: intro, local: true }, false);
+    addMsg({ r: "assistant", t: intro, local: true, ui: true }, false);
   }
 
   /* =====================================================================
@@ -1356,6 +1390,6 @@
   window.SQLM_COACH = {
     open, close, count: (id) => counts[id] || 0,
     // for tests
-    _: { extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, offlineHint, offlineExplain, offlineTerm, offlinePerf, offlineAlt, termsIn, isTermQ, pickChallenge, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, setLevel, level: () => lvl(), room: () => room },
+    _: { guardSpoilers, similarity, extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, offlineHint, offlineExplain, offlineTerm, offlinePerf, offlineAlt, termsIn, isTermQ, pickChallenge, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, setLevel, level: () => lvl(), room: () => room },
   };
 })();

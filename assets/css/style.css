@@ -508,6 +508,8 @@ body.coach-open .timer { right: 458px; }
 .cm-check pre.cc-planpre { font-size: 11.5px; max-height: 260px; }
 .cc-err { color: var(--hard); font-size: 13px; }
 .cchip.main { border-color: var(--accent); color: var(--accent-text); }
+.cm-spoiler { margin: 6px 0; border: 1px dashed var(--border); border-radius: 8px; padding: 6px 10px; }
+.cm-spoiler > summary { cursor: pointer; color: var(--accent-text); font-size: 13px; }
 .cvar li.ok { color: var(--ok-text); }
 .cvar li.bad { color: var(--hard); }
 .typing { display: inline-flex; gap: 4px; padding: 6px 0; }

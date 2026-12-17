@@ -81,6 +81,8 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     that breaks it** (its data, the expected and your output), **how your query ran step by step** (rows after
     each JOIN / WHERE / GROUP BY…) and **▶ Step through it visually**, which opens the step-through visualizer
     on your own query.
+  - **Hints first:** if the AI writes out (nearly) the full solution without being asked, that code is folded
+    behind "Show it anyway?". Your own queries are never folded.
   - Without WebGPU you get the built-in **offline coach**: the same query checks, progressive hints, edge
     cases, a scripted mock interview, talk-track scripts and a self-check score, all from per-problem
     interview notes (`assets/js/coach-data.js`).
