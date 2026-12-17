@@ -770,7 +770,7 @@
         if (c.base && c.base.ok) (c.variants || []).forEach((v) => !v.ok && WEAK[v.kind] && seen.add(v.kind));
         if (m.fix && FIX_WEAK[m.fix.id]) seen.add(FIX_WEAK[m.fix.id]);
         if (c.extraTrace && c.extraTrace.type === "fanout") seen.add("fanout");
-        const VDW = { intdiv: "int-div", times: "fanout", round: "rounding", "round-early": "rounding", pct: "scale", frac: "scale", "null-zero": "null" };
+        const VDW = { off: "off-by-one", intdiv: "int-div", times: "fanout", round: "rounding", "round-early": "rounding", pct: "scale", frac: "scale", "null-zero": "null" };
         if (c.valueDiff && VDW[c.valueDiff.kind]) seen.add(VDW[c.valueDiff.kind]);
       });
       seen.forEach((k) => { (P.weak[k] = P.weak[k] || []).push(r.id); });
@@ -869,6 +869,91 @@
     const d = j.drop;
     return `**Where did \`${j.needle}\` go?** It's in your input data, but ${d.kind === "later" ? `it's lost after the joins and filters (${d.title})` : `**${d.title}${d.sec && d.sec !== "Input" && d.sec !== "Main" ? ` (in ${d.sec})` : ""}** drops it`}. ${dropWhy(j)}`;
   }
+  // "Read my query": the learner's own SQL in plain English, in the order the database runs it.
+  // Pure parsing (steps.js plan), no model, so it's exact and instant; in Talk mode it's first person.
+  function narrate(sql, p, me) {
+    const ST = window.SQLM_STEPS, seed = SEEDS[p.id];
+    if (!ST || !seed || seed.check) return "";
+    let stages;
+    try { stages = ST.plan(sql, seed); } catch (e) { return ""; }
+    if (!stages || !stages.length) return "";
+    const flat = (x) => String(x || "").replace(/`/g, "").replace(/\s+/g, " ").trim();
+    const c = (x, n = 80) => { const f = flat(x); return "`" + (f.length > n ? f.slice(0, n - 1) + "…" : f) + "`"; };
+    const say = (t) => (me ? "I " + t.charAt(0).toLowerCase() + t.slice(1) : t);
+    const secs = [], by = {};
+    stages.filter((st) => st.kind !== "input").forEach((st) => { const k = st.sec || ""; if (!by[k]) { by[k] = []; secs.push(k); } by[k].push(st); });
+    const head = (k) => /^WITH /.test(k) ? `**First, build ${c(k.slice(5))}** (a named step you can use later):` : /^Subquery|· Subquery/.test(k) ? `**${k} runs first:**` : /Part \d/.test(k) ? `**${k}:**` : secs.length > 1 ? "**Then the main query:**" : "";
+    const out = [];
+    let topGroup = null;
+    secs.forEach((k) => {
+      const L = [], list = by[k];
+      let started = false;
+      const lefts = [];
+      list.forEach((st) => {
+        let from = st.from;
+        if (!from && st.kind === "final" && st.final) { // a final-only scope: read its FROM from the text, ignoring nested subqueries
+          let t = flat(st.final).replace(/^WITH\b.*?\)\s*(?=SELECT\b)/i, "");
+          for (let i = 0; i < 6 && /\([^()]*\)/.test(t); i++) t = t.replace(/\([^()]*\)/g, "(…)");
+          const m = /\bFROM\s+(.+?)(?=\s+(?:WHERE|GROUP|HAVING|ORDER|LIMIT|OFFSET|FETCH|WINDOW)\b|$)/i.exec(t);
+          from = m ? m[1] : "";
+          if (!m && (st.role === "top" || !st.role)) st.noFrom = true;
+        }
+        if (!started && from && st.kind !== "join") { L.push(say(`Start with ${c(from)}.`)); started = true; }
+        if (st.kind === "join") {
+          started = true;
+          st.items.forEach((it, i) => {
+            const nm = c(it.table || it.text, 40) + (it.alias && it.table && it.alias.toLowerCase() !== it.table.toLowerCase() ? ` (as \`${it.alias}\`)` : "");
+            if (!i) return L.push(say(`Start with ${nm}.`));
+            const who = "`" + (it.alias || it.table || "its") + "`";
+            if (/LEFT/i.test(it.type)) { lefts.push(it.alias || it.table); return L.push(say(`Bring in ${nm} with a **LEFT JOIN** on ${c(it.on, 60)}: every row on the left stays; where nothing matches, ${who}'s columns are NULL.`)); }
+            if (/RIGHT/i.test(it.type)) return L.push(say(`Bring in ${nm} with a **RIGHT JOIN** on ${c(it.on, 60)}: every ${who} row stays, even with no match on the left.`));
+            if (/FULL/i.test(it.type)) return L.push(say(`Bring in ${nm} with a **FULL JOIN** on ${c(it.on, 60)}: rows from both sides stay, matched where possible.`));
+            if (/CROSS/i.test(it.type) || it.comma || !it.on) return L.push(say(`Pair every row with every ${who} row (all combinations${it.comma ? "; the WHERE below decides which pairs count" : ""}).`));
+            L.push(say(`Join ${nm} on ${c(it.on, 60)}: each row pairs with every ${who} row that matches (several matches → several rows), and rows with **no match are dropped** (inner JOIN).`));
+          });
+        } else if (st.kind === "where") {
+          const cs = st.conds || [];
+          L.push(say(cs.length > 1 ? `Keep only the rows where **${st.op === "OR" ? "any" : "all"}** of these hold: ${cs.map((x) => c(x, 50)).join(st.op === "OR" ? " or " : " and ")}.` : `Keep only the rows where ${c(cs[0] || st.where)}.`));
+          if (cs.some((x) => /<>|!=|\bNOT\s+IN\b/i.test(x)) && !/IS\s+(NOT\s+)?NULL|COALESCE|IFNULL|IS\s+DISTINCT/i.test(st.where || cs.join(" "))) L.push("Careful: a row whose column is NULL fails `<>` / `NOT IN` too (NULL compared with anything is not TRUE), so it's dropped.");
+          const hit = lefts.find((a) => cs.some((x) => new RegExp("\\b" + a + "\\.\\w+", "i").test(x) && !/IS\s+NULL/i.test(x)));
+          if (hit) L.push(`Careful: this WHERE tests \`${hit}\`'s columns, which are NULL for unmatched rows, so it throws away what the LEFT JOIN kept: it now acts like an inner JOIN. Put the condition in the ON clause if you meant to keep them.`);
+        } else if (st.kind === "group") {
+          const ag = (st.sumItems || []).filter((x) => !x.having).map((x) => "**" + flat(x.label) + "**");
+          if (st.implicit) L.push(say(`Squash all those rows into **one row**${ag.length ? ` and compute ${ag.join(", ")}` : ""}.`));
+          else L.push(say(`Make one group per ${(st.keyLabels || []).map((x) => c(x, 30)).join(" + ")}${ag.length ? ` and compute ${ag.join(", ")} for each group` : ""}.`));
+          if (st.having) L.push(say(`Keep only the groups where ${c(st.having)} (HAVING filters groups, after they're built).`));
+          if (st.role === "top" || !st.sec || st.sec === "Main") topGroup = st;
+        } else if (st.kind === "window") {
+          (st.wins || []).slice(0, 3).forEach((x) => {
+            const w = x.w, part = w.partition.length ? `within each ${w.partition.map((y) => c(y, 30)).join(" + ")}` : "over all rows";
+            L.push(say(`Compute **${flat(x.label)}** = \`${w.fn}\` for each row, ${part}${w.orderText ? `, in order of ${c(w.orderText, 40)}` : ""}. A window function keeps every row (unlike GROUP BY).`));
+          });
+        } else if (st.kind === "compute") {
+          (st.comps || []).slice(0, 4).forEach((x) => L.push(say(`Compute **${flat(x.label)}** = ${c(x.expr, 60)}${x.kase ? ": the CASE tries each WHEN in order, the first true one wins, and with no match it gives the ELSE (or NULL)" : ""}.`)));
+        } else if (st.kind === "union") {
+          L.push(say(`Stack the rows of ${(st.partLabels || []).join(" and ")}: ${/ALL/i.test((st.ops || [])[0] || "") ? "UNION ALL keeps duplicates" : /UNION/i.test((st.ops || [])[0] || "") ? "UNION removes duplicate rows" : (st.ops || [])[0]}.`));
+        } else if (st.kind === "final") {
+          if (st.distinct) L.push(say("Remove duplicate rows (DISTINCT)."));
+          if (st.order) L.push(say(`Sort by ${c(st.order, 50)}.`));
+          if (st.offset != null) L.push(say(`Skip the first ${st.offset} row${st.offset === 1 ? "" : "s"}.`));
+          if (st.limit != null) L.push(say(`Keep only the first ${st.limit} row${st.limit === 1 ? "" : "s"}${st.order ? "" : " (with no ORDER BY, which ones is not guaranteed)"}.`));
+          if (st.role === "top" || !st.role) {
+            if (st.noFrom) { L.push(say("Return **one row** made of the SELECT values (there's no FROM).")); if (secs.some((x) => /Subquery/.test(x))) L.push("A subquery used as a value gives **NULL** when it finds no row, so you still get one row back, not an empty result."); }
+            else L.push(say("Return the SELECT columns."));
+          } else if (st.role === "sub") L.push(`Its result is used in ${c(st.usedIn, 60)}.`);
+          else if (st.role === "cte" || st.role === "derived") L.push(`That gives the rows of \`${st.name}\`.`);
+        }
+      });
+      if (!L.length) return;
+      const h = head(k);
+      out.push((h ? h + "\n" : "") + L.map((x, i) => `${i + 1}. ${x}`).join("\n"));
+    });
+    if (!out.length) return "";
+    const grain = topGroup && !topGroup.implicit ? `**Each output row is one** ${(topGroup.keyLabels || []).map((x) => c(x, 30)).join(" + ")}.` : topGroup ? "**The output is a single row.**" : "";
+    const intro = me ? "**Say it like this** (in the order the database runs it, not the order you type it):" : "**Your query in plain English**, in the order the database runs it (FROM → JOIN → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT):";
+    const end = me ? "Then say what one output row means and name one edge case (NULLs, ties, no match)." : "Does every step match what the task asks for? If one doesn't, that's where to look.";
+    return [intro, ...out, grain, end].filter(Boolean).join("\n\n");
+  }
   const VD_WHY = {
     intdiv: () => "looks like **integer division**: dividing two integers drops the fraction (7 / 2 = 3). Multiply by `1.0` (or CAST to numeric) *before* dividing.",
     pct: () => "yours is exactly **×100**: the task wants a fraction (0.33), not a percentage (33).",
@@ -876,6 +961,9 @@
     times: (v) => `every value is exactly **×${v.x}**: some rows are counted ${v.x} times. Look for a JOIN that matches one row with several, or a missing DISTINCT.`,
     round: (v) => `only the **rounding** differs: round to ${v.d} decimal${v.d === 1 ? "" : "s"} with \`ROUND(…, ${v.d})\`.`,
     "round-early": (v) => `you round to fewer decimals than expected (${v.d}), or round too early (before dividing). Round once, at the end, to ${v.d} decimals.`,
+    off: (v) => v.x > 0
+      ? `each value is **${v.x} too high**: an extra row gets counted. \`COUNT(*)\` also counts the all-NULL row a LEFT JOIN makes when nothing matches (use \`COUNT(col)\`), or a boundary (\`>=\` vs \`>\`, BETWEEN includes both ends) lets one more row in.`
+      : `each value is **${-v.x} too low**: a row is missed. \`COUNT(col)\` skips NULLs (\`COUNT(*)\` doesn't), a boundary (\`>\` vs \`>=\`) leaves one out, or an inner JOIN drops a row with no match.`,
     "null-zero": () => "you return **NULL where 0 is expected**: an aggregate over no rows is NULL. Wrap it in `COALESCE(…, 0)`.",
   };
   function valueLine(v) {
@@ -984,7 +1072,7 @@
   const MODES = [["coach", "Coach"], ["interviewer", "Interviewer"], ["talk", "Talk track"]];
   const CHIPS = {
     coach: {
-      beginner: [["explain", "Explain the problem"], ["approach", "Here's my approach…"], ["hint", "Give me a hint"], ["check", "Check my query"], ["term", "Explain a term"], ["quiz", "Quiz me"], ["solution", "Show solution"]],
+      beginner: [["explain", "Explain the problem"], ["approach", "Here's my approach…"], ["hint", "Give me a hint"], ["check", "Check my query"], ["read", "Read my query"], ["term", "Explain a term"], ["quiz", "Quiz me"], ["solution", "Show solution"]],
       intermediate: [["approach", "Here's my approach…"], ["check", "Check my query"], ["hint", "Give me a hint"], ["edges", "Edge cases to test"], ["bug", "Spot the bug"], ["alt", "Solve it another way"], ["solution", "Show solution"]],
       expert: [["approach", "Here's my approach…"], ["check", "Check my query"], ["perf", "Performance review"], ["bug", "Spot the bug"], ["alt", "Solve it another way"], ["follow", "Harder follow-up"], ["solution", "Show solution"]],
     },
@@ -994,13 +1082,14 @@
       expert: [["iv-start", "Start the interview"], ["check", "Check my query"], ["iv-follow", "Ask me a follow-up"], ["perf", "Discuss performance"], ["iv-score", "I'm done: score me"]],
     },
     talk: {
-      beginner: [["script", "Script for this problem"], ["opening", "Opening lines"], ["stuck", "What to say when stuck"], ["rewrite", "Rewrite my explanation"], ["term", "Explain a term"]],
-      intermediate: [["script", "Script for this problem"], ["rewrite", "Rewrite my explanation"], ["opening", "Opening lines"], ["stuck", "What to say when stuck"], ["score", "Score my explanation"]],
-      expert: [["rewrite", "Rewrite my explanation"], ["tradeoffs", "Trade-offs to mention"], ["script", "Script for this problem"], ["score", "Score my explanation"]],
+      beginner: [["script", "Script for this problem"], ["read", "Narrate my query"], ["opening", "Opening lines"], ["stuck", "What to say when stuck"], ["rewrite", "Rewrite my explanation"], ["term", "Explain a term"]],
+      intermediate: [["script", "Script for this problem"], ["read", "Narrate my query"], ["rewrite", "Rewrite my explanation"], ["opening", "Opening lines"], ["stuck", "What to say when stuck"], ["score", "Score my explanation"]],
+      expert: [["rewrite", "Rewrite my explanation"], ["read", "Narrate my query"], ["tradeoffs", "Trade-offs to mention"], ["script", "Script for this problem"], ["score", "Score my explanation"]],
     },
   };
   const chipsFor = (mode) => (CHIPS[mode] || CHIPS.coach)[lvl()];
   const CHIP_TEXT = {
+    read: "Read my query back to me in plain English.",
     hint: "Can I get a hint?", edges: "What edge cases should I test?", "iv-start": "Let's start the mock interview.", "iv-follow": "Ask me a follow-up question.",
     "iv-score": "I'm done. How did I do?", script: "Give me a script for how to talk through this problem.", opening: "How should I open when I get this problem?",
     stuck: "What should I say if I get stuck on this one?", score: "Score my explanation so far.", rewrite: "Rewrite my last explanation so it sounds clear and confident.",
@@ -1275,10 +1364,16 @@
     }
     if (intent === "bug") return bugStart();
     let sql = opts.sql || (text ? extractSQL(text) : "");
-    if ((intent === "check" || intent === "perf") && !sql) {
+    if ((intent === "check" || intent === "perf" || intent === "read") && !sql) {
       sql = (LS.get("sqlm.try." + cur.id, "") || "").trim();
       if (!sql && intent === "perf") { const lc = lastCheckMsg(); if (lc) sql = lc.sql; }
-      if (!sql) { addMsg({ r: "assistant", t: `There's no query to ${intent === "perf" ? "review" : "check"} yet. Write it in the **Try it** tab (or paste the SQL here), then press **${intent === "perf" ? "Performance review" : "Check my query"}** again.`, local: true, ui: true }, false); return; }
+      if (!sql) { addMsg({ r: "assistant", t: `There's no query to ${intent === "perf" ? "review" : intent === "read" ? "read" : "check"} yet. Write it in the **Try it** tab (or paste the SQL here), then press **${intent === "perf" ? "Performance review" : intent === "read" ? (room.mode === "talk" ? "Narrate my query" : "Read my query") : "Check my query"}** again.`, local: true, ui: true }, false); return; }
+    }
+    if (intent === "read") {
+      addMsg({ r: "user", t: text || CHIP_TEXT.read, intent });
+      const t = narrate(sql, cur, room.mode === "talk");
+      addMsg({ r: "assistant", t: t || "I can only read SELECT queries step by step (not DDL/DML scripts). Press **Check my query** to run it instead.", local: true });
+      return;
     }
     if (!text && !intent) return;
     // a question about a term ("what's a CTE?") outside the interview
@@ -1969,6 +2064,6 @@
   window.SQLM_COACH = {
     open, close, count: (id) => counts[id] || 0,
     // for tests
-    _: { guardSpoilers, similarity, extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, offlineHint, offlineExplain, offlineTerm, offlinePerf, offlineAlt, termsIn, isTermQ, quizQuestion, quizAnswer, bugJudge, voiceStats, deliveryNote, buildProfile, refreshProfile, historyLine, tickClock, fixNote, fixShow, clipPair, nextProblem, journeyLine, extraLine, drillFor, valueLine, sessionLine, dueInfo, rubricSummary, scoreRows, pickChallenge, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, setLevel, level: () => lvl(), room: () => room },
+    _: { guardSpoilers, similarity, extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, offlineHint, offlineExplain, offlineTerm, offlinePerf, offlineAlt, termsIn, isTermQ, quizQuestion, quizAnswer, bugJudge, voiceStats, deliveryNote, buildProfile, refreshProfile, historyLine, tickClock, fixNote, fixShow, clipPair, nextProblem, journeyLine, extraLine, drillFor, valueLine, sessionLine, narrate, dueInfo, rubricSummary, scoreRows, pickChallenge, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, setLevel, level: () => lvl(), room: () => room },
   };
 })();

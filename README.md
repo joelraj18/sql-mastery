@@ -88,7 +88,13 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     fan-out (why COUNT/SUM come out too big), and a row that shouldn't be there names the WHERE it slips through.
   - **Why are my numbers wrong?** When your rows line up with the expected ones but a value differs, the
     check compares the pairs and names the likely cause: integer division (`6` vs `6.96`), a percentage
-    vs a fraction (×100), double counting (every value exactly ×2), rounding, or NULL where 0 was expected.
+    vs a fraction (×100), double counting (every value exactly ×2), counts off by one (`COUNT(*)` after a
+    LEFT JOIN, a `>` vs `>=` boundary), rounding, or NULL where 0 was expected.
+  - **Read my query** (Beginner) / **Narrate my query** (Talk track): your own SQL in plain English, in the
+    order the database runs it (FROM → JOIN → WHERE → GROUP BY → SELECT → ORDER BY → LIMIT), with what each
+    JOIN keeps or drops, what one output row means, and warnings for the classic traps (`<>` dropping NULL
+    rows, a WHERE that turns a LEFT JOIN into an inner one, LIMIT without ORDER BY). In Talk track it's in
+    the first person, ready to say out loud. Instant and exact: no model involved.
   - With the AI model on, every prompt carries a one-line **session summary** (checks so far, what the last
     one failed on, hints used, solution seen, interview time), so the coach keeps its bearings after older
     turns are trimmed from its short context.

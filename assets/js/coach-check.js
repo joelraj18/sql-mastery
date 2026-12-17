@@ -507,6 +507,7 @@ SET search_path TO public, compat;`;
       if (a !== 0 && near(b, a * 100)) return { k: "frac" };
       if (Number.isInteger(a) && !Number.isInteger(b) && a === Math.trunc(b)) return { k: "intdiv" };
       if (b !== 0 && a / b >= 1.9 && Math.abs(a / b - Math.round(a / b)) < 0.02) return { k: "times", x: Math.round(a / b) };
+      if (Number.isInteger(a) && Number.isInteger(b) && Math.abs(a - b) <= 2) return { k: "off", x: a - b };
       const de = dec(ev), dm = dec(mv);
       if (dm > de && Math.abs(Math.round(a * 10 ** de) / 10 ** de - b) < 1e-9) return { k: "round", d: de };
       if (dm < de && Math.abs(Math.round(b * 10 ** dm) / 10 ** dm - a) < 1e-9) return { k: "round-early", d: de };
