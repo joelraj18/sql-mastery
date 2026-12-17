@@ -770,7 +770,7 @@
         if (c.base && c.base.ok) (c.variants || []).forEach((v) => !v.ok && WEAK[v.kind] && seen.add(v.kind));
         if (m.fix && FIX_WEAK[m.fix.id]) seen.add(FIX_WEAK[m.fix.id]);
         if (c.extraTrace && c.extraTrace.type === "fanout") seen.add("fanout");
-        const VDW = { off: "off-by-one", intdiv: "int-div", times: "fanout", round: "rounding", "round-early": "rounding", pct: "scale", frac: "scale", "null-zero": "null" };
+        const VDW = { "last-digit": "rounding", off: "off-by-one", intdiv: "int-div", times: "fanout", round: "rounding", "round-early": "rounding", pct: "scale", frac: "scale", "null-zero": "null" };
         if (c.valueDiff && VDW[c.valueDiff.kind]) seen.add(VDW[c.valueDiff.kind]);
       });
       seen.forEach((k) => { (P.weak[k] = P.weak[k] || []).push(r.id); });
@@ -998,6 +998,7 @@
     off: (v) => v.x > 0
       ? `each value is **${v.x} too high**: an extra row gets counted. \`COUNT(*)\` also counts the all-NULL row a LEFT JOIN makes when nothing matches (use \`COUNT(col)\`), or a boundary (\`>=\` vs \`>\`, BETWEEN includes both ends) lets one more row in.`
       : `each value is **${-v.x} too low**: a row is missed. \`COUNT(col)\` skips NULLs (\`COUNT(*)\` doesn't), a boundary (\`>\` vs \`>=\`) leaves one out, or an inner JOIN drops a row with no match.`,
+    "last-digit": (v) => `only the **last decimal** is off by one: usually the value was **cut off instead of rounded** (\`TRUNCATE\`/\`TRUNC\`, \`FLOOR\`, a cast to an integer type) or rounded before the final step. Use \`ROUND(…, ${v.d})\` once, at the end.`,
     "null-zero": () => "you return **NULL where 0 is expected**: an aggregate over no rows is NULL. Wrap it in `COALESCE(…, 0)`.",
   };
   function valueLine(v) {

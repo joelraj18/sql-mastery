@@ -28,6 +28,11 @@ CREATE OR REPLACE FUNCTION compat.date_sub(a timestamp, i interval) RETURNS time
 CREATE OR REPLACE FUNCTION compat.curdate() RETURNS date LANGUAGE sql STABLE AS 'SELECT CURRENT_DATE';
 CREATE OR REPLACE FUNCTION compat.getdate() RETURNS timestamp LANGUAGE sql STABLE AS 'SELECT LOCALTIMESTAMP';
 CREATE OR REPLACE FUNCTION compat.len(a text) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT LENGTH(a)';
+CREATE OR REPLACE FUNCTION compat."left"(a date, n int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT pg_catalog.left(a::text, n)';
+CREATE OR REPLACE FUNCTION compat."left"(a timestamp, n int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT pg_catalog.left(a::text, n)';
+CREATE OR REPLACE FUNCTION compat."right"(a date, n int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT pg_catalog.right(a::text, n)';
+CREATE OR REPLACE FUNCTION compat."substring"(a date, f int, n int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT pg_catalog.substr(a::text, f, n)';
+CREATE OR REPLACE FUNCTION compat."substring"(a timestamp, f int, n int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT pg_catalog.substr(a::text, f, n)';
 CREATE OR REPLACE FUNCTION compat.round(a double precision, d int) RETURNS numeric LANGUAGE sql IMMUTABLE AS 'SELECT round(a::numeric, d)';
 CREATE OR REPLACE FUNCTION compat.bsum_sf(s bigint, b boolean) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT CASE WHEN b IS NULL THEN s ELSE COALESCE(s, 0) + b::int END';
 CREATE OR REPLACE AGGREGATE compat.sum(boolean) (SFUNC = compat.bsum_sf, STYPE = bigint);
@@ -88,6 +93,12 @@ SET search_path TO public, compat;`;
     rep(/\bINTERVAL\s+(-?\d+)\s+(DAY|MONTH|YEAR|HOUR|MINUTE|SECOND|WEEK|QUARTER)S?\b/gi, "INTERVAL '$1 $2'", "INTERVAL n DAY");
     rep(/\bINTERVAL\s+([A-Za-z_]\w*\s*\([^()]*\)(?:\s+OVER\s*\([^()]*\))?|[A-Za-z_][\w.]*)\s+(DAY|MONTH|YEAR|HOUR|MINUTE|SECOND|WEEK)S?\b/gi, "(($1) * INTERVAL '1 $2')", "INTERVAL expr DAY");
     rep(/<=>/g, " IS NOT DISTINCT FROM ", "<=> (null-safe =)");
+    // MySQL REGEXP/RLIKE follow the column's collation: case-insensitive by default; BINARY makes it case-sensitive
+    rep(/\b(NOT\s+)?(?:REGEXP|RLIKE)\s+BINARY\b/gi, (m, not) => (not ? " !~ " : " ~ "), "REGEXP BINARY");
+    rep(/\b(NOT\s+)?(?:REGEXP|RLIKE)\b(?!_)/gi, (m, not) => (not ? " !~* " : " ~* "), "REGEXP (case-insensitive, like MySQL's default collation)");
+    rep(/('\d{4}-\d{2}-\d{2}(?:[ T][\d:.]+)?')(\s*[-+]\s*(?:INTERVAL\b|\(\())/g, "CAST($1 AS timestamp)$2", null);
+    rep(/\b(UCASE|LCASE)\s*\(/gi, (m, f) => (/^u/i.test(f) ? "UPPER(" : "LOWER("), "UCASE/LCASE");
+    rep(/\b(SUBSTR|MID)\s*\(/gi, "SUBSTRING(", null);
     rep(/\bAS\s+(?:UN)?SIGNED(\s+INTEGER)?\b/gi, "AS int", "CAST AS SIGNED");
     rep(/\bAS\s+(?:DATETIME2?|SMALLDATETIME)\b/gi, "AS timestamp", "DATETIME");
     rep(/\bAS\s+NVARCHAR\b/gi, "AS varchar", null);
@@ -137,6 +148,9 @@ SET search_path TO public, compat;`;
     fn("DATE_FORMAT", (a) => a.length === 2 && lit(a[1]) ? `to_char(${ts(a[0])}, ${myFmt(a[1])})` : null, "DATE_FORMAT");
     fn("FORMAT", (a) => a.length === 2 && lit(a[1]) && /[yMdHhms]/.test(a[1]) ? `to_char(${ts(a[0])}, ${netFmt(a[1])})` : null, "FORMAT(date, …)");
     // other functions
+    fn("TRUNCATE", (a) => a.length === 2 ? `TRUNC(${a[0]}, ${a[1]})` : null, "TRUNCATE(x, d)");
+    fn("ADDDATE", (a) => a.length === 2 ? (/^\(?\s*INTERVAL\b/i.test(a[1]) ? `(${ts(a[0])} + ${a[1]})` : `(CAST(${a[0]} AS date) + (${a[1]}))`) : null, "ADDDATE");
+    fn("SUBDATE", (a) => a.length === 2 ? (/^\(?\s*INTERVAL\b/i.test(a[1]) ? `(${ts(a[0])} - ${a[1]})` : `(CAST(${a[0]} AS date) - (${a[1]}))`) : null, "SUBDATE");
     fn("IIF", (a) => a.length === 3 ? `(CASE WHEN ${a[0]} THEN ${a[1]} ELSE ${a[2]} END)` : null, "IIF()");
     fn("IF", (a) => a.length === 3 ? `(CASE WHEN ${a[0]} THEN ${a[1]} ELSE ${a[2]} END)` : null, null);
     fn("CHARINDEX", (a) => a.length === 2 ? `POSITION(${a[0]} IN ${a[1]})` : null, "CHARINDEX");
@@ -220,10 +234,18 @@ SET search_path TO public, compat;`;
       const a = j;
       if (m[j] === "(") { const c = closeParen(m, j); return c < 0 ? null : [a, c + 1]; }
       const w = /^[-+]?[A-Za-z_0-9.]+/.exec(m.slice(j));
-      if (!w) return null;
+      if (!w || /^(CASE|INTERVAL|NOT|EXISTS|SELECT|ARRAY|DATE|TIMESTAMP)$/i.test(w[0])) return null; // keep it simple: no NULLIF
       j += w[0].length;
       let k = j; while (/\s/.test(m[k] || "")) k++;
-      if (m[k] === "(") { const c = closeParen(m, k); if (c < 0) return null; j = c + 1; const o = /^\s*OVER\s*\(/i.exec(m.slice(j)); if (o) { const c2 = closeParen(m, j + o[0].length - 1); if (c2 > 0) j = c2 + 1; } }
+      if (m[k] === "(") {
+        const c = closeParen(m, k); if (c < 0) return null; j = c + 1;
+        for (;;) { // FILTER (WHERE …) and OVER (…) belong to the call
+          const o = /^\s*(?:FILTER|OVER)\s*\(/i.exec(m.slice(j)); if (!o) break;
+          const c2 = closeParen(m, j + o[0].length - 1); if (c2 < 0) return null; j = c2 + 1;
+        }
+        if (/^\s*OVER\s+[A-Za-z_]/i.test(m.slice(j))) return null; // OVER named_window
+      }
+      if (/^\s*::/.test(m.slice(j))) return null; // b::numeric: leave the cast where it is
       return [a, j];
     };
     let out = "", i = 0;
@@ -254,19 +276,36 @@ SET search_path TO public, compat;`;
       return seed && seed.check ? LAB().q(db, seed.check) : r;
     });
   }
+  function groupKeyFix(sql, err) {
+    const m = /column "([A-Za-z_]\w*)\.([A-Za-z_]\w*)" must appear in the GROUP BY/i.exec(err || "") || /column "([A-Za-z_]\w*)" must appear in the GROUP BY/i.exec(err || "");
+    if (!m) return null;
+    const qual = m[2] ? m[1] : "", col = m[2] || m[1], mask = maskQ(sql);
+    const re = /\bGROUP\s+BY\s+/gi;
+    let g;
+    while ((g = re.exec(mask))) {
+      let d = 0, end = mask.length;
+      for (let i = g.index + g[0].length; i < mask.length; i++) { if (mask[i] === "(") d++; else if (mask[i] === ")") { if (!d) { end = i; break; } d--; } else if (!d && (mask[i] === ";" || /^(HAVING|ORDER|LIMIT|UNION|WINDOW|OFFSET|FETCH)\b/i.test(mask.slice(i, i + 7)) && /\s/.test(mask[i - 1]))) { end = i; break; } }
+      const list = sql.slice(g.index + g[0].length, end), keys = topSplit(list, ",").map((x) => x.trim());
+      const hasKey = keys.some((k) => { const q = /^(?:([A-Za-z_]\w*)\.)?([A-Za-z_]\w*)$/.exec(k); return q && (q[1] || "").toLowerCase() === qual.toLowerCase() && /(^id$|_id$|id$)/i.test(q[2]); });
+      if (hasKey) { const at = g.index + g[0].length + list.replace(/\s+$/, "").length; return sql.slice(0, at) + `, ${qual ? qual + "." : ""}${col}` + sql.slice(at); }
+    }
+    return null;
+  }
   // run the learner's SQL; on a PostgreSQL error retry translated from MySQL / SQL Server (with helper functions).
   // With dialect "mysql", / is MySQL's decimal division. `compat` (from an earlier run) skips straight to helpers.
-  async function runMine(seed, sql, dialect, compat) {
+  async function runMine(seed, sql, dialect, compat, opts) {
     const notes = [], orig = sql;
     if (dialect === "mysql") { const d = mysqlDiv(sql); if (d !== sql) { sql = d; notes.push("MySQL / (decimal division)"); } }
-    if (compat) { try { return { res: await runOn(seed, sql, true), sql, notes, compat: true }; } catch (e) { return { err: e.message || String(e) }; } }
+    const KN = "GROUP BY a key column (its other columns are allowed: one value per key)";
+    const got = (r, ns, c) => ({ res: r.res, sql: r.sql, notes: r.keyFix ? ns.concat([KN]) : ns, compat: c || undefined });
+    if (compat) { try { return got(await runKey(seed, sql, true), notes, true); } catch (e) { return { err: e.message || String(e) }; } }
     const portable = async (out) => {
-      if (sql === orig || out.err) return out;
+      if (sql === orig || out.err || !(opts && opts.portable)) return out;
       try { const raw = await runOn(seed, out.compat ? shim(orig, dialect).sql : orig, !!out.compat); if (!LAB().sameResult(raw, out.res)) out.divDiffers = true; } catch (e) { /* the raw form doesn't run: nothing to compare */ }
       return out;
     };
     let e1;
-    try { return await portable({ res: await runOn(seed, sql, false), sql, notes }); }
+    try { return await portable(got(await runKey(seed, sql, false), notes)); }
     catch (e) { e1 = e.message || String(e); }
     const sh = shim(sql, dialect), m = maskQ(sh.sql), used = [];
     (m.match(/\b(IFNULL|IF|YEAR|MONTH|DAY|DATE_ADD|DATE_SUB|CURDATE|GETDATE|LEN)\s*\(/gi) || []).forEach((x) => { const n = x.replace(/\s*\($/, "").toUpperCase() + "()"; if (!used.includes(n)) used.push(n); });
@@ -275,13 +314,21 @@ SET search_path TO public, compat;`;
     const all = notes.concat(sh.notes, used.filter((u) => !sh.notes.includes(u)));
     if (!all.length) all.push("MySQL/SQL Server helper functions");
     let e2;
-    try { return await portable({ res: await runOn(seed, sh.sql, true), sql: sh.sql, notes: all, compat: true }); } catch (e) { e2 = e.message || String(e); }
+    try { return await portable(got(await runKey(seed, sh.sql, true), all, true)); } catch (e) { e2 = e.message || String(e); }
     if (/ORDER BY expressions must appear in select list|invalid UNION\/INTERSECT\/EXCEPT ORDER BY/i.test(e2)) {
       const w = wrapOrder(sh.sql);
       if (w) for (const q of [w.wrapped, w.dropped]) { try { return { res: await runOn(seed, q, true), sql: q, notes: all.concat(["ORDER BY moved outside DISTINCT/UNION"]), compat: true }; } catch (e) { /* next */ } }
     }
     // MySQL/SQL Server users: the error after translation is the real one; PostgreSQL users: their own error
+    if (sql !== orig) { const r = await runMine(seed, orig, null, false); if (!r.err) return r; } // the / rewrite broke it: run it as written
     return { err: dialect && dialect !== "postgres" ? e2 : e1 };
+  }
+  // runOn, retrying a GROUP BY that leaves out columns of the grouped key's own row
+  async function runKey(seed, sql, compat) {
+    for (let k = 0; ; k++) {
+      try { return { res: await runOn(seed, sql, compat), sql, keyFix: k > 0 }; }
+      catch (e) { const f = k < 4 && groupKeyFix(sql, e.message || String(e)); if (!f) throw e; sql = f; }
+    }
   }
   const tryRun = async (seed, sql) => { try { return { res: await runOn(seed, sql, false) }; } catch (e) { return { err: e.message || String(e) }; } };
 
@@ -730,6 +777,7 @@ SET search_path TO public, compat;`;
       const de = dec(ev), dm = dec(mv);
       if (dm > de && Math.abs(Math.round(a * 10 ** de) / 10 ** de - b) < 1e-9) return { k: "round", d: de };
       if (dm < de && Math.abs(Math.round(b * 10 ** dm) / 10 ** dm - a) < 1e-9) return { k: "round-early", d: de };
+      if (de > 0 && dm === de && Math.abs(Math.abs(a - b) - 10 ** -de) < 1e-9) return { k: "last-digit", d: de, x: a < b ? -1 : 1 };
       return { k: "other" };
     }
     const hits = [];
@@ -929,7 +977,7 @@ SET search_path TO public, compat;`;
     const task = args.task || "";
     const out = { ran: false, lint: lint(sql, { ref: refs && refs[0], tsCols, wantsOrder: /\b(order(ed)? by|sorted|ascending|descending)\b/i.test(task), allowStar: /\b(delete|update|all columns)\b/i.test(task) }) };
     if (!seed || !refs || !refs.length) { out.note = "This exercise has no sample data, so the query wasn't run."; return out; }
-    const mine = await runMine(seed, sql, dialect);
+    const mine = await runMine(seed, sql, dialect, false, { portable: true });
     out.ran = true;
     if (mine.err) {
       out.error = mine.err; out.errorHelp = explainError(mine.err);
@@ -1033,7 +1081,7 @@ SET search_path TO public, compat;`;
     return L.join("\n");
   }
 
-  const api = { check, expected, journey, extraTrace, valueDiff, mutants, bugPuzzles, mutationKey, repairs, oneFix, REPAIRS, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _cache: cache };
+  const api = { check, expected, journey, extraTrace, valueDiff, mutants, bugPuzzles, mutationKey, repairs, oneFix, REPAIRS, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _mysqlDiv: mysqlDiv, _cache: cache };
   root.SQLM_CHECK = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

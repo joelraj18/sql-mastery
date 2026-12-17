@@ -66,7 +66,9 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     PostgreSQL. That covers `DATEADD`/`DATEDIFF(day, …)`/`DATEPART`/`DATETRUNC`, `DATE_FORMAT`/`FORMAT`,
     `TIMESTAMPDIFF`, `TOP n` (also in subqueries, `WITH TIES`), `IIF`/`IF`, `GROUP_CONCAT … SEPARATOR`,
     `STRING_AGG … WITHIN GROUP`, `SUM(cond)`/`AVG(cond)`, `<=>`, `CAST AS SIGNED`, `CROSS APPLY`, `LIKE '[a-z]%'`,
-    recursive CTEs without `RECURSIVE`, `DELETE a FROM … JOIN`, backticks/brackets and more. With MySQL picked,
+    recursive CTEs without `RECURSIVE`, `DELETE a FROM … JOIN`, `REGEXP` (case-insensitive, as in MySQL),
+    `LEFT(date, 7)`, `TRUNCATE(x, d)`, `ADDDATE`, `UCASE`, a GROUP BY on a key column with its other columns
+    selected, backticks/brackets and more. With MySQL picked,
     `/` is MySQL's decimal division (and `x / 0` is NULL), so a correct MySQL query isn't called integer
     division. When it would give different numbers in PostgreSQL/SQL Server you get a portability tip.
     Checked against the site's own solutions: 128/131 MySQL and 125/128 SQL Server versions pass (the rest
