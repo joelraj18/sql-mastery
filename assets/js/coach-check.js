@@ -467,6 +467,94 @@ SET search_path TO public, compat;`;
     return { list };
   }
 
+  /* ---------------- "one change fixes it": search single-token repairs of the learner's query ---------------- */
+  // `to` returns one or more replacements for the matched text
+  const REPAIRS = [
+    { id: "eq-null", re: /(?<![<>!])=\s*NULL\b/gi, to: () => "IS NULL", area: "the NULL check", what: "`= NULL` is never true: it should be `IS NULL`" },
+    { id: "ne-null", re: /(<>|!=)\s*NULL\b/gi, to: () => "IS NOT NULL", area: "the NULL check", what: "`<> NULL` is never true: it should be `IS NOT NULL`" },
+    { id: "inner-left", re: /\b(?:INNER\s+)?JOIN\b/gi, skip: /\b(LEFT|RIGHT|FULL|CROSS|OUTER|NATURAL)\s+$/i, to: () => "LEFT JOIN", area: "the JOIN", what: "this needs a `LEFT JOIN`: an inner `JOIN` drops the rows that have no match" },
+    { id: "left-inner", re: /\bLEFT\s+(?:OUTER\s+)?JOIN\b/gi, to: () => "JOIN", area: "the JOIN", what: "this needs an inner `JOIN`: the `LEFT JOIN` keeps rows that have no match" },
+    { id: "rownum", re: /\bROW_NUMBER\s*\(\s*\)/gi, to: () => ["DENSE_RANK()", "RANK()"], area: "the ranking function", what: "`ROW_NUMBER()` breaks ties arbitrarily: tied rows need the same rank" },
+    { id: "rank", re: /(?<!_)\bRANK\s*\(\s*\)/gi, to: () => ["DENSE_RANK()", "ROW_NUMBER()"], area: "the ranking function", what: "the ranking function treats ties differently from what the problem needs" },
+    { id: "dense", re: /\bDENSE_RANK\s*\(\s*\)/gi, to: () => ["RANK()", "ROW_NUMBER()"], area: "the ranking function", what: "the ranking function treats ties differently from what the problem needs" },
+    { id: "gt", re: /(?<![<>!=])>(?![=>])/g, to: () => ">=", area: "the comparison", what: "the boundary value itself must be included: `>=`, not `>`" },
+    { id: "gte", re: />=/g, to: () => ">", area: "the comparison", what: "the boundary value itself must be excluded: `>`, not `>=`" },
+    { id: "lt", re: /(?<![<>!=])<(?![=>])/g, to: () => "<=", area: "the comparison", what: "the boundary value itself must be included: `<=`, not `<`" },
+    { id: "lte", re: /<=/g, to: () => "<", area: "the comparison", what: "the boundary value itself must be excluded: `<`, not `<=`" },
+    { id: "union-all", re: /\bUNION\b(?!\s+ALL\b)/gi, to: () => "UNION ALL", area: "how the parts are combined", what: "`UNION` removes duplicate rows that should stay: use `UNION ALL`" },
+    { id: "union", re: /\bUNION\s+ALL\b/gi, to: () => "UNION", area: "how the parts are combined", what: "`UNION ALL` keeps duplicates that should be removed: use `UNION`" },
+    { id: "count-distinct", re: /\bCOUNT\s*\(\s*(?!DISTINCT\b|\*)/gi, to: () => "COUNT(DISTINCT ", area: "what gets counted", what: "duplicates are counted more than once: count `DISTINCT` values" },
+    { id: "count-plain", re: /\bCOUNT\s*\(\s*DISTINCT\s+/gi, to: () => "COUNT(", area: "what gets counted", what: "every row should be counted here, not distinct values" },
+    { id: "count-star", re: /\bCOUNT\s*\(\s*(?!\*|DISTINCT\b)[\w.]+\s*\)/gi, to: () => "COUNT(*)", area: "what gets counted", what: "`COUNT(column)` skips NULLs: `COUNT(*)` counts every row" },
+    { id: "add-distinct", re: /\bSELECT\s+(?!DISTINCT\b)/gi, to: () => "SELECT DISTINCT ", area: "duplicates in the output", what: "the result has duplicate rows: it needs `SELECT DISTINCT`" },
+    { id: "rm-distinct", re: /\bSELECT\s+DISTINCT\s+/gi, to: () => "SELECT ", area: "duplicates in the output", what: "`DISTINCT` removes rows that should stay" },
+    { id: "desc", re: /\bDESC\b/gi, to: () => "ASC", area: "the sort order", what: "the sort direction is flipped" },
+    { id: "asc", re: /\bASC\b/gi, to: () => "DESC", area: "the sort order", what: "the sort direction is flipped" },
+    { id: "add-desc", re: /\bORDER\s+BY\s+[\w.]+(?:\s*\([^()]*\))?(?!\s*(?:ASC|DESC)\b)/gi, to: (m) => m + " DESC", area: "the sort order", what: "it sorts the wrong way: it needs `DESC`" },
+    { id: "min-max", re: /\bMIN\s*\(/gi, to: () => "MAX(", area: "the aggregate", what: "`MIN` should be `MAX`" },
+    { id: "max-min", re: /\bMAX\s*\(/gi, to: () => "MIN(", area: "the aggregate", what: "`MAX` should be `MIN`" },
+    { id: "lag-lead", re: /\bLAG\s*\(/gi, to: () => "LEAD(", area: "LAG / LEAD", what: "it looks at the wrong neighbouring row: `LEAD`, not `LAG`" },
+    { id: "lead-lag", re: /\bLEAD\s*\(/gi, to: () => "LAG(", area: "LAG / LEAD", what: "it looks at the wrong neighbouring row: `LAG`, not `LEAD`" },
+    { id: "not-in", re: /\bNOT\s+IN\b/gi, to: () => "IN", area: "the subquery condition", what: "the condition is inverted: `IN`, not `NOT IN`" },
+    { id: "in", re: /\bIN\s*\(/gi, skip: /\bNOT\s+$/i, to: () => "NOT IN (", area: "the subquery condition", what: "the condition is inverted: `NOT IN`, not `IN`" },
+    { id: "not-exists", re: /\bNOT\s+EXISTS\b/gi, to: () => "EXISTS", area: "the subquery condition", what: "the condition is inverted: `EXISTS`, not `NOT EXISTS`" },
+    { id: "exists", re: /\bEXISTS\b/gi, skip: /\bNOT\s+$/i, to: () => "NOT EXISTS", area: "the subquery condition", what: "the condition is inverted: `NOT EXISTS`, not `EXISTS`" },
+    { id: "and-or", re: /\bAND\b/gi, skip: /\bBETWEEN\s+\S+\s+$/i, to: () => "OR", area: "how the conditions combine", what: "the conditions should be joined with `OR`, not `AND`" },
+    { id: "or-and", re: /\bOR\b/gi, to: () => "AND", area: "how the conditions combine", what: "the conditions should be joined with `AND`, not `OR`" },
+    { id: "int-div", re: /(?<![\w.*])([\w.]+(?:\s*\([^()]*\))?)\s*\/\s*(?=[\w(])/gi, to: (m, a) => `${a} * 1.0 / `, area: "the division", what: "integer division drops the fraction: multiply by `1.0` first" },
+    { id: "or-null", raw: true, re: /(?<![\w.])([A-Za-z_][\w.]*)\s*(<>|!=|NOT\s+IN\s*\([^()]*\))\s*('[^']*'|-?\d+(?:\.\d+)?|[A-Za-z_][\w.]*)?/gi, skip: /\bIS\s+$/i, to: (m, col) => `(${m.trim()} OR ${col} IS NULL)`, area: "NULL handling", what: "rows where the column is NULL are dropped: `<>` and `NOT IN` are never true for NULL, so add `OR … IS NULL`" },
+    { id: "coalesce", re: /\b(?:SUM|AVG|MAX|MIN|COUNT)\s*\([^()]*\)/gi, skip: /\bCOALESCE\s*\(\s*$/i, to: (m) => `COALESCE(${m}, 0)`, area: "NULL handling", what: "an aggregate over no rows gives NULL: wrap it in `COALESCE(…, 0)`" },
+    { id: "sum-case", re: /\bCOUNT\s*\(\s*CASE\b/gi, to: () => "SUM(CASE", area: "how the conditions are counted", what: "`COUNT(CASE … ELSE 0 END)` counts the zeros too: use `SUM`" },
+    { id: "plus-n", re: /([+-])\s*(\d+)\b(?!\s*(?:PRECEDING|FOLLOWING|\.))/g, to: (m, op, n) => [`${op} ${+n + 1}`, +n > 1 ? `${op} ${+n - 1}` : null].filter(Boolean), area: "the arithmetic", what: "the number is off by one" },
+    { id: "frame", re: /\b(\d+)\s+PRECEDING\b/gi, to: (m, n) => [`${+n - 1} PRECEDING`, `${+n + 1} PRECEDING`].filter((x) => !/^-/.test(x)), area: "the window frame", what: "the window frame is off by one row" },
+    { id: "interval", raw: true, re: /\bINTERVAL\s*'(\d+)/gi, to: (m, n) => [`INTERVAL '${+n - 1}`, `INTERVAL '${+n + 1}`], area: "the date arithmetic", what: "the INTERVAL is off by one" },
+  ];
+  // blank out string literals and comments, so repairs never edit inside them
+  const maskSQL = (sql) => sql.replace(/'(?:[^']|'')*'|"[^"]*"|--[^\n]*|\/\*[\s\S]*?\*\//g, (m) => " ".repeat(m.length));
+  function repairs(sql, max) {
+    const masked = maskSQL(sql), out = [], seen = new Set([sql]);
+    for (const r of REPAIRS) {
+      r.re.lastIndex = 0;
+      const src = r.raw ? sql : masked;
+      let m;
+      while ((m = r.re.exec(src))) {
+        if (!m[0].length) { r.re.lastIndex++; continue; }
+        if (r.skip && r.skip.test(src.slice(Math.max(0, m.index - 40), m.index))) continue;
+        const orig = sql.slice(m.index, m.index + m[0].length);
+        const groups = m.slice(1).map((g, i) => (g == null ? g : sql.substr(m.index + m[0].indexOf(g), g.length)));
+        [].concat(r.to(orig, ...groups)).forEach((rep) => {
+          const fixed = sql.slice(0, m.index) + rep + sql.slice(m.index + m[0].length);
+          if (seen.has(fixed)) return;
+          seen.add(fixed);
+          out.push({ id: r.id, area: r.area, what: r.what, at: m.index, len: m[0].length, rep, sql: fixed });
+        });
+      }
+    }
+    return out.slice(0, max || 40);
+  }
+  // fast pass/fail: sample data first (most candidates fail there), then every edge case
+  async function passesAll(id, seed, refs, sql) {
+    const S = LAB().sameResult, V = await validVariants(id, seed, refs, 10);
+    const mine = await runMine(seed, sql);
+    if (mine.err || !S(mine.res, V.base)) return false;
+    for (const v of V.list) { const r = await runMine(v.seed, mine.sql); if (r.err || !S(r.res, v.expect)) return false; }
+    return true;
+  }
+  async function oneFix(args) {
+    const { id, sql, refs, seed } = args, t0 = Date.now(), budget = args.budget || 4000;
+    if (!seed || !refs || !refs.length || !sql) return { fix: null };
+    const cands = repairs(sql);
+    let tried = 0;
+    for (const c of cands) {
+      if (Date.now() - t0 > budget) return { fix: null, tried, total: cands.length, ms: Date.now() - t0, outOfTime: true };
+      tried++;
+      if (!(await passesAll(id, seed, refs, c.sql))) continue;
+      const ls = sql.slice(0, c.at).split("\n").length, lines = sql.split("\n"), fl = c.sql.split("\n");
+      return { fix: { id: c.id, area: c.area, what: c.what, line: ls, lines: lines.length, before: lines[ls - 1].trim(), after: (fl[ls - 1] || "").trim(), token: sql.substr(c.at, c.len), rep: c.rep, sql: c.sql }, tried, total: cands.length, ms: Date.now() - t0 };
+    }
+    return { fix: null, tried, total: cands.length, ms: Date.now() - t0 };
+  }
+
   /* ---------------- the full check ---------------- */
   // args: { id, sql, refs: [postgres sql...], seed, task }
   async function check(args) {
@@ -563,7 +651,7 @@ SET search_path TO public, compat;`;
     return L.join("\n");
   }
 
-  const api = { check, expected, mutants, bugPuzzles, mutationKey, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _cache: cache };
+  const api = { check, expected, mutants, bugPuzzles, mutationKey, repairs, oneFix, REPAIRS, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _cache: cache };
   root.SQLM_CHECK = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

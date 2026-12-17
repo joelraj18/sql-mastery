@@ -10,6 +10,7 @@ self.onmessage = async (e) => {
     if (args && args.op === "warm") r = await self.SQLM_LAB.withData(null, async () => ({ ready: true }));
     else if (args && args.op === "expected") r = await C.expected(args);
     else if (args && args.op === "bugs") r = await C.bugPuzzles(args);
+    else if (args && args.op === "fix") r = await C.oneFix(args);
     else {
       r = await C.check(args);
       r.facts = C.factsText(r);

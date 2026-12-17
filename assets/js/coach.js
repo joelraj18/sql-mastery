@@ -175,7 +175,8 @@
         if (lastFactsKept) continue;
         lastFactsKept = true;
         const perf = (intent === "perf" || lvl() === "expert") && m.perfFacts ? "\n" + m.perfFacts : "";
-        content = `FACTS (automatic run of the learner's query on PostgreSQL):\n${m.facts}${perf}\nThe query was:\n${m.sql}`;
+        const fx = m.fix && m.fix.token && m.fix.rep ? `\nONE-CHANGE FIX (verified: this single edit makes the query pass the sample and every edge case. Guide the learner toward it with a question about ${m.fix.area}; do NOT state the edit unless they ask for it): line ${m.fix.line}, change \`${m.fix.token.trim()}\` to \`${m.fix.rep.trim()}\`. Why: ${m.fix.what.replace(/`/g, "")}.` : "";
+        content = `FACTS (automatic run of the learner's query on PostgreSQL):\n${m.facts}${fx}${perf}\nThe query was:\n${m.sql}`;
       }
       const c = est(content);
       if (used + c > budget) { dropped = true; if (m.r !== "check") break; else continue; }
@@ -282,6 +283,11 @@
     room.hint = (room.hint || 0) + 1;
     const n = room.hint, lv = lvl();
     const pats = patTitles(p), c0 = refConcepts(p)[0];
+    const lc = lastCheckMsg();
+    if (n === 1 && lc && lc.fix && lc.check && !lc.check.ok) {
+      const f = lc.fix;
+      return `**Hint 1 (nudge):** your last query is **one small change** away from passing every test. Look at **${f.area}**${f.lines > 1 ? ` on line ${f.line}` : ""}: ${FIX_Q[f.id] || "what exactly does it do on the edge-case data in the check above?"}`;
+    }
     if (n === 1) {
       const g = lv === "beginner" && c0 && gloss(C2G[c0.k]);
       return `**Hint 1 (nudge):** this is a ${pats.length ? `**${pats.join("** / **")}**` : "classic"} problem. ${(c0 || {}).q || "What is the grain of the output?"}${g ? `\n\n${glossLine(g, true)}` : ""}`;
@@ -296,6 +302,40 @@
       if (sk) return `**Hint 4 (skeleton):** the shape of a working answer. Fill in each \`___\`:\n\`\`\`sql\n${sk}\n\`\`\`\nPut it in **Try it**, fill the blanks, then **Check my query**.`;
     }
     return "That was the last hint. Press **Show solution** to see it, then close it and rewrite it from memory.";
+  }
+  // a guiding question per kind of one-change fix (doesn't give the edit away)
+  const FIX_Q = {
+    "eq-null": "what does `= NULL` return for a row where the value really is NULL?", "ne-null": "what does `<> NULL` return, even for non-NULL values?",
+    "inner-left": "which rows disappear when there's no match on the other side?", "left-inner": "should rows with no match on the other side be in the answer at all?",
+    rownum: "what happens when two rows tie?", rank: "what happens when two rows tie, and what should the next rank be?", dense: "what happens when two rows tie, and what should the next rank be?",
+    gt: "should a value exactly equal to the limit be included?", gte: "should a value exactly equal to the limit be included?", lt: "should a value exactly equal to the limit be included?", lte: "should a value exactly equal to the limit be included?",
+    "union-all": "should duplicate rows between the two parts survive?", union: "should duplicate rows between the two parts survive?",
+    "count-distinct": "can the same value appear more than once, and should it count twice?", "count-plain": "should repeated values count more than once here?", "count-star": "what does COUNT(column) do with NULLs?",
+    "add-distinct": "can the same row appear twice in your output?", "rm-distinct": "are there rows that legitimately repeat?",
+    desc: "which end of the order do you need?", asc: "which end of the order do you need?", "add-desc": "which end of the order do you need?",
+    "min-max": "is it the smallest or the largest you're after?", "max-min": "is it the smallest or the largest you're after?",
+    "lag-lead": "do you need the previous row or the next one?", "lead-lag": "do you need the previous row or the next one?",
+    "not-in": "is the condition the right way round?", in: "is the condition the right way round?", "not-exists": "is the condition the right way round?", exists: "is the condition the right way round?",
+    "and-or": "must a row meet both conditions, or either one?", "or-and": "must a row meet both conditions, or either one?",
+    "int-div": "what is 1 / 2 in integer arithmetic?", "or-null": "what happens to rows where that column is NULL?", coalesce: "what does SUM/COUNT give when there are no rows at all?",
+    "sum-case": "what does COUNT count when the CASE returns 0?", "plus-n": "is the number in that expression off by one?", frame: "how many rows should the window frame cover?", interval: "is the date gap off by one?",
+  };
+  function fixNote(f, prevFix) {
+    const lv = lvl(), where = f.lines > 1 ? ` on line ${f.line}` : "";
+    if (lv === "expert" && !prevFix) return { t: "**You're one token away** from a query that passes every test. Find it before you check again.", acts: null };
+    const lead = lv === "expert" ? "**Still one token away.**" : "**Good news: one small change makes your query pass every test.**";
+    return { t: `${lead} Look at **${f.area}**${where}. Ask yourself: ${FIX_Q[f.id] || "what does it do on the edge-case data above?"}`, acts: [["fix:show", "Show me the change"]] };
+  }
+  // just the part of the line around the edit
+  function clipPair(a, b) {
+    let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++;
+    let j = 0; while (j < a.length - i && j < b.length - i && a[a.length - 1 - j] === b[b.length - 1 - j]) j++;
+    const from = Math.max(0, i - 40), cut = (x, end) => (from > 0 ? "…" : "") + x.slice(from, Math.min(x.length, end + 40)) + (end + 40 < x.length ? "…" : "");
+    return [cut(a, a.length - j), cut(b, b.length - j)];
+  }
+  function fixShow(f) {
+    const [a, b] = clipPair(f.before, f.after);
+    return `**The change${f.lines > 1 ? ` (line ${f.line})` : ""}:** ${f.what}.\n\`\`\`diff\n- ${a}\n+ ${b}\n\`\`\`\nIn an interview, say it like this: "I found it: ${f.what.replace(/`/g, "").replace(/:.*/, "")}. Let me re-run my edge cases."`;
   }
   function offlineEdges(p) {
     const D = DATA[p.id] || {};
@@ -329,7 +369,7 @@
       `**Handy phrases:** ${(TALK.phrases || []).join(" · ")}`,
     ].join("\n");
   }
-  function offlineScore(p, room) {
+  function scoreRows(p, room) {
     const mine = room.msgs.filter((m) => m.r === "user" && !m.intent).map((m) => m.t).join("\n");
     const checks = room.msgs.filter((m) => m.r === "check");
     const last = checks[checks.length - 1];
@@ -349,6 +389,16 @@
       const nf = vs.reduce((a, m) => a + Object.values(m.voice.fillers || {}).reduce((x, y) => x + y, 0), 0), per = nf / Math.max(1, w / 100);
       rows.push(["Delivery", sc(5 - (wpm > 175 || wpm < 100 ? 1 : 0) - (per > 6 ? 2 : per > 3 ? 1 : 0)), `${wpm} words/min over ${vs.length} spoken answer(s), ${nf} filler word(s)`]);
     }
+    return rows;
+  }
+  // keep every score, so the profile can show progress over time
+  function recordScore(p, room) {
+    const rows = scoreRows(p, room);
+    room.scores = (room.scores || []).concat({ at: Date.now(), rows: rows.map((r) => [r[0], r[1]]) }).slice(-20);
+    return rows;
+  }
+  function offlineScore(p, room) {
+    const rows = scoreRows(p, room);
     const low = rows.slice().sort((a, b) => a[1] - b[1]).slice(0, 2);
     return `**Self-check score (offline estimate):**\n${rows.map((r) => `- **${r[0]}:** ${"★".repeat(r[1])}${"☆".repeat(5 - r[1])} ${r[2]}`).join("\n")}\n\n${statsLine(p, room)}\n\n**Work on next:** ${low.map((r) => (RUBRIC.find((x) => x[0] === r[0]) || [0, "Delivery: aim for 120–160 words a minute and swap filler words for a short pause."])[1]).join(" ")}`;
   }
@@ -548,7 +598,7 @@
     const q = room.quizScore || { r: 0, t: 0 };
     q.t++; if (ok) q.r++;
     room.quizScore = q;
-    return `${ok ? `✓ **Right: ${g.n}.**` : `✗ Not quite: **${o.n}** is something else (${o.d.split(/(?<=\.)\s/)[0].replace(/\.$/, "")}). The answer is **${g.n}**.`}\n${glossLine(g, true)}\n\nScore so far: ${q.r}/${q.t}. Press **Quiz me** for another.`;
+    return `${ok ? `✓ **Right: ${g.n}.**` : `✗ Not quite: **${o.n}** is something else (${((/^(.*?(?<!\be\.g|\bi\.e|\bvs)\.)(?:\s|$)/.exec(o.d) || [0, o.d])[1]).replace(/\.$/, "")}). The answer is **${g.n}**.`}\n${glossLine(g, true)}\n\nScore so far: ${q.r}/${q.t}. Press **Quiz me** for another.`;
   }
 
   /* ---- spot the bug: a verified one-change bug in the reference ---- */
@@ -618,14 +668,32 @@
     "count-distinct": ["counting duplicates", "Decide whether you count rows or distinct values."],
     "between-ts": ["BETWEEN on timestamps", "Use >= start AND < next day for timestamp ranges."],
     union: ["UNION vs UNION ALL", "UNION removes duplicates; use UNION ALL unless you want that."],
+    "join-type": ["inner vs LEFT JOIN", "Ask \"must rows with no match survive?\" before you pick the join."],
+    boundary: ["`>` vs `>=` boundaries", "Say the boundary out loud: is a value exactly equal to the limit in or out?"],
+    sort: ["sort direction", "Say which end you need (highest first? oldest first?) before writing ORDER BY."],
+    negation: ["inverted conditions (IN / EXISTS)", "Read the condition back in plain words: \"keep rows that have NO …\"."],
+    "logic-ops": ["AND vs OR", "Write the conditions as a sentence first: both, or either?"],
+    "off-by-one": ["off-by-one numbers", "Test the smallest case by hand: day 1 to day 2 is a gap of 1."],
+    "cond-count": ["counting with CASE", "COUNT counts every non-NULL value, zeros included: use SUM(CASE … 1 ELSE 0 END)."],
+    neighbour: ["LAG vs LEAD", "Say which row you compare with: the previous one (LAG) or the next one (LEAD)."],
+    "agg-fn": ["MIN vs MAX", "Name the extreme you need before writing the aggregate."],
   };
+  // which weak spot a verified one-change fix points at
+  const FIX_WEAK = { "eq-null": "eq-null", "ne-null": "eq-null", "inner-left": "join-type", "left-inner": "join-type", rownum: "tie", rank: "tie", dense: "tie",
+    gt: "boundary", gte: "boundary", lt: "boundary", lte: "boundary", "union-all": "union", union: "union", "count-distinct": "count-distinct", "count-plain": "count-distinct",
+    "count-star": "null", "add-distinct": "dup", "rm-distinct": "dup", desc: "sort", asc: "sort", "add-desc": "sort", "min-max": "agg-fn", "max-min": "agg-fn",
+    "lag-lead": "neighbour", "lead-lag": "neighbour", "not-in": "negation", in: "negation", "not-exists": "negation", exists: "negation", "and-or": "logic-ops", "or-and": "logic-ops",
+    "int-div": "int-div", "or-null": "null", coalesce: "null", "sum-case": "cond-count", "plus-n": "off-by-one", frame: "off-by-one", interval: "off-by-one" };
   function buildProfile(rooms) {
-    const P = { at: Date.now(), tried: 0, solved: 0, firstTry: 0, hints: 0, solEarly: 0, bugs: { r: 0, t: 0 }, quiz: { r: 0, t: 0 }, weak: {}, revisit: [] };
+    const P = { at: Date.now(), tried: 0, solved: 0, firstTry: 0, hints: 0, solEarly: 0, bugs: { r: 0, t: 0 }, quiz: { r: 0, t: 0 }, weak: {}, revisit: [], due: [], scores: [] };
     rooms.forEach((r) => {
       const msgs = r.msgs || [], checks = msgs.filter((m) => m.r === "check" && m.check);
       if (r.bugScore) { P.bugs.r += r.bugScore.r; P.bugs.t += r.bugScore.t; }
       if (r.quizScore) { P.quiz.r += r.quizScore.r; P.quiz.t += r.quizScore.t; }
+      (r.scores || []).forEach((x) => P.scores.push({ id: r.id, at: x.at, rows: x.rows }));
       if (!checks.length) return;
+      const d = dueInfo(r);
+      if (d && d.due) P.due.push({ id: r.id, ...d });
       P.tried++;
       const st = stats(r), seen = new Set();
       if (st.firstOk) P.solved++;
@@ -637,19 +705,42 @@
         if (c.colsNote) seen.add("cols");
         if (c.ran && !c.error && c.base && !c.base.ok && !c.colsNote) seen.add("logic");
         if (c.base && c.base.ok) (c.variants || []).forEach((v) => !v.ok && WEAK[v.kind] && seen.add(v.kind));
+        if (m.fix && FIX_WEAK[m.fix.id]) seen.add(FIX_WEAK[m.fix.id]);
       });
       seen.forEach((k) => { (P.weak[k] = P.weak[k] || []).push(r.id); });
       if (!st.firstOk || st.sol || st.hints >= 3 || st.attempts >= 4) P.revisit.push({ id: r.id, why: !st.firstOk ? "not solved yet" : st.sol ? "solved after viewing the solution" : st.hints >= 3 ? `${st.hints} hints` : `${st.attempts} attempts` });
     });
     P.top = Object.entries(P.weak).map(([k, ids]) => ({ k, n: ids.length, ids })).sort((a, b) => b.n - a.n);
+    P.due.sort((a, b) => b.over - a.over);
+    P.scores.sort((a, b) => a.at - b.at);
+    P.rubric = rubricSummary(P.scores);
     return P;
+  }
+  /* spaced review: 1, 3, 7, 14 then 30 days after each day you solved it */
+  const DAY = 864e5, GAPS = [1, 3, 7, 14, 30];
+  function dueInfo(r) {
+    const ok = (r.msgs || []).filter((m) => m.r === "check" && m.check && m.check.ok);
+    if (!ok.length) return null;
+    const days = new Set(ok.map((m) => new Date(m.at).toDateString())), last = Math.max(...ok.map((m) => m.at));
+    const gap = GAPS[Math.min(days.size, GAPS.length) - 1], ago = Math.floor((Date.now() - last) / DAY);
+    return { reps: days.size, ago, gap, due: ago >= gap, over: ago - gap };
+  }
+  // per-rubric averages: latest score per problem, plus first vs recent trend
+  function rubricSummary(scores) {
+    if (!scores.length) return null;
+    const avg = (list) => { const t = {}, n = {}; list.forEach((x) => x.rows.forEach(([k, v]) => { t[k] = (t[k] || 0) + v; n[k] = (n[k] || 0) + 1; })); const o = {}; Object.keys(t).forEach((k) => { o[k] = +(t[k] / n[k]).toFixed(1); }); return o; };
+    const latest = {}; scores.forEach((x) => { latest[x.id] = x; });
+    const now = avg(Object.values(latest));
+    const trend = scores.length >= 4 ? { from: avg(scores.slice(0, 3)), to: avg(scores.slice(-3)) } : null;
+    const weakest = Object.entries(now).sort((a, b) => a[1] - b[1])[0];
+    return { now, trend, weakest: weakest ? { k: weakest[0], v: weakest[1] } : null, n: scores.length };
   }
   const profile = () => { try { return JSON.parse(LS.get("sqlm.coach.profile", "null")); } catch (e) { return null; } };
   async function refreshProfile() {
     const rooms = (await allRooms()).filter((r) => !room || r.id !== room.id);
     if (room) rooms.push(room);
     const P = buildProfile(rooms);
-    LS.set("sqlm.coach.profile", JSON.stringify({ ...P, weak: undefined, top: P.top.slice(0, 8), revisit: P.revisit.slice(0, 20) }));
+    LS.set("sqlm.coach.profile", JSON.stringify({ ...P, weak: undefined, scores: undefined, top: P.top.slice(0, 8), revisit: P.revisit.slice(0, 20), due: P.due.slice(0, 20) }));
     return P;
   }
   // "you've tripped on X in N other problems": only patterns seen in 2+ rooms
@@ -661,10 +752,14 @@
     return `**A pattern in your history:** ${WEAK[hit.k][0]} tripped you up in ${n} other problem${n > 1 ? "s" : ""} too. ${WEAK[hit.k][1]}`;
   }
   function historyLine() {
-    const P = profile(); if (!P || !P.top || !P.top.length) return "";
-    const top = P.top.filter((w) => w.n >= 2).slice(0, 3);
-    if (!top.length) return "";
-    return `LEARNER HISTORY (from their other problems): their queries most often broke on ${top.map((w) => `${WEAK[w.k][0]} (${w.n} problems)`).join(", ")}. First-try correct: ${P.firstTry}/${P.tried}. When relevant, nudge them to check these.`;
+    const P = profile(); if (!P) return "";
+    const me = cur && cur.id;
+    const top = (P.top || []).map((w) => ({ ...w, n: w.ids.filter((x) => x !== me).length })).filter((w) => w.n >= 2 && WEAK[w.k]).sort((a, b) => b.n - a.n).slice(0, 3);
+    const L = [];
+    if (top.length) L.push(`their queries most often broke on ${top.map((w) => `${WEAK[w.k][0].replace(/`/g, "")} (${w.n} problems)`).join(", ")}. First-try correct: ${P.firstTry}/${P.tried}`);
+    const R = P.rubric;
+    if (R && R.weakest && R.n >= 2) L.push(`their weakest interview skill so far is ${R.weakest.k} (${R.weakest.v}/5 over ${R.n} scored sessions)`);
+    return L.length ? `LEARNER HISTORY (from their other problems): ${L.join("; ")}. When relevant, nudge them on these.` : "";
   }
 
   function offlineReply(p, room, text, intent, check, ctx) {
@@ -734,7 +829,7 @@
      ===================================================================== */
   function mdToHTML(src) {
     const blocks = [];
-    const keep = (code, lang) => { blocks.push({ code: code.replace(/\n+$/, ""), eg: lang === "eg", spoiler: lang === "spoiler" }); return `\u0000${blocks.length - 1}\u0000`; };
+    const keep = (code, lang) => { blocks.push({ code: code.replace(/\n+$/, ""), eg: lang === "eg", spoiler: lang === "spoiler", diff: lang === "diff" }); return `\u0000${blocks.length - 1}\u0000`; };
     let s = String(src || "")
       // fenced blocks need a newline after the opening fence (an unclosed one runs to the end while streaming)
       .replace(/```[ \t]*(\w+)?[ \t]*\n([\s\S]*?)(?:\n?[ \t]*```|$)/g, (m, lang, code) => "\n" + keep(code, lang) + "\n")
@@ -758,7 +853,8 @@
     }
     close();
     return out.join("").replace(/<p>\u0000(\d+)\u0000<\/p>|\u0000(\d+)\u0000/g, (m, a, b) => {
-      const { code, eg, spoiler } = blocks[a != null ? a : b];
+      const { code, eg, spoiler, diff } = blocks[a != null ? a : b];
+      if (diff) return `<div class="cm-code eg cfix"><pre class="sql">${code.split("\n").map((l) => `<span class="dl${l[0] === "-" ? " d-del" : l[0] === "+" ? " d-ins" : ""}">${hl(l)}</span>`).join("")}</pre></div>`;
       if (eg) return `<div class="cm-code eg"><pre class="sql">${hl(code)}</pre></div>`;
       const box = `<div class="cm-code"><pre class="sql">${hl(code)}</pre><div class="cm-code-act">`;
       if (spoiler) return `<details class="cm-spoiler"><summary>This looks like the full solution. Show it anyway?</summary>${box}<button type="button" class="btn small ghost" data-cm="copy">Copy</button><button type="button" class="btn small ghost" data-cm="try">Put in Try it</button><button type="button" class="btn small ghost" data-cm="check">Check this</button></div></div></details>`;
@@ -875,6 +971,7 @@
     const ta = $("#coach-input", root);
     if (!opts.noFocus) setTimeout(() => ta.focus(), 30);
     if (!room.msgs.length) welcome();
+    else reviewPrompt();
     lastAct = Date.now(); nudged = 0; tickClock();
     prewarm();
     if (AI().warmCheck) AI().warmCheck().catch(() => { /* reported on the first check */ });
@@ -888,6 +985,13 @@
     const b = cur && document.querySelector(`[data-coach="${CSS.escape(cur.id)}"]`);
     if (b) b.focus();
   }
+  // this problem is due for a spaced review: offer to re-solve it from memory (once a day)
+  function reviewPrompt() {
+    const d = dueInfo(room), today = new Date().toDateString();
+    if (!d || !d.due || room.reviewAsked === today) return;
+    room.reviewAsked = today;
+    addMsg({ r: "assistant", local: true, ui: true, acts: [["recall:start", "Start from memory"]], t: `**Review time.** You solved this ${d.ago} day${d.ago === 1 ? "" : "s"} ago. Re-solving it from memory now (review ${d.reps + 1}) is what makes the pattern stick. Close the Solution tab, start the clock, and talk it through.` });
+  }
   const LEVEL_ACTS = [["level:beginner", "I'm new to SQL"], ["level:intermediate", "I know the basics"], ["level:expert", "I'm interview-ready: push me"]];
   function welcome() {
     const ai = aiState();
@@ -900,10 +1004,17 @@
       "Write your query in **Try it** (or paste it here) and press **Check my query**: I run it on real PostgreSQL against the reference solution and generated edge cases, and show you step by step how your query ran.",
       ai === "none" ? "\n_Your browser can't run the AI model (no WebGPU), so I'm the built-in offline coach. Voice still works._" : "",
     ];
-    const P = profile(), w = P && P.top && P.top.find((x) => x.n >= 2 && !x.ids.includes(cur.id));
+    const P = profile(), w = P && P.top && P.top.find((x) => x.n >= 2 && !x.ids.includes(cur.id) && WEAK[x.k]);
     if (w) lines.push(`\n**Heads-up from your other problems:** ${WEAK[w.k][0]} tripped you up in ${w.n} of them. ${WEAK[w.k][1]}`);
+    const today = new Date().toDateString(), due = P && P.due ? P.due.filter((d) => d.id !== cur.id) : [];
+    let acts = level ? null : LEVEL_ACTS;
+    if (due.length && LS.get("sqlm.coach.dueSeen", "") !== today) {
+      LS.set("sqlm.coach.dueSeen", today);
+      lines.push(`\n**${due.length} problem${due.length > 1 ? "s are" : " is"} due for review** (solved a while ago: re-solve from memory so it sticks).`);
+      if (level) acts = [["open:profile", "See what's due"]];
+    }
     if (!level) lines.push("\n**How much SQL do you know?** I'll adjust how I explain things (change it any time with **Level** at the top).");
-    addMsg({ r: "assistant", t: lines.join("\n"), local: true, ui: true, acts: level ? null : LEVEL_ACTS }, false);
+    addMsg({ r: "assistant", t: lines.join("\n"), local: true, ui: true, acts }, false);
   }
   const LEVEL_INTRO = {
     beginner: "**Beginner level.** I'll use plain words, explain every SQL term, show you what the answer should look like and how your query runs step by step. Start with **Explain the problem**.",
@@ -1106,8 +1217,20 @@
         } catch (e) { check = { ran: false, error: "The checker couldn't start: " + e.message, lint: [], facts: "" }; }
         el.remove(); room.msgs.pop();
         const n = room.msgs.filter((x) => x.r === "check").length + 1;
-        addMsg({ r: "check", sql, check: slimCheck(check), facts: check.facts || "", perfFacts: check.perfFacts || "", n, pid: cur.id, showPerf: intent === "perf" || undefined });
-        if (room.bug && check.ok) {
+        const prevFix = (lastCheckMsg() || {}).fix;
+        const cmsg = { r: "check", sql, check: slimCheck(check), facts: check.facts || "", perfFacts: check.perfFacts || "", n, pid: cur.id, showPerf: intent === "perf" || undefined };
+        addMsg(cmsg);
+        // search single-token edits of their query that pass every test
+        if (check.ran && !check.ok && !check.error && !check.timeout && seed) {
+          let fx = null;
+          try { fx = await AI().check({ op: "fix", id: cur.id, sql, refs: refsPG(cur), seed }, 15000); } catch (e) { fx = null; }
+          if (fx && fx.fix) {
+            cmsg.fix = fx.fix;
+            const fnote = fixNote(fx.fix, prevFix);
+            addMsg({ r: "assistant", t: fnote.t, local: true, acts: fnote.acts && fnote.acts.map(([k, t]) => [`${k}:${room.msgs.indexOf(cmsg)}`, t]) });
+          }
+        }
+        if (room.bug && check.ok && similarity(sql, room.bug.sql || "") >= 0.7) {
           const r = bugReveal(room, room.bug, "fixed");
           addMsg({ r: "assistant", t: r.t, local: true, tables: r.tables });
           refreshProfile();
@@ -1144,8 +1267,8 @@
     if (!left.length) { room.bugsDone = []; left = all; again = true; }
     // experts get the subtle ones (the sample data still passes) first
     const b = lvl() === "expert" ? left[0] : left.find((x) => !x.subtle) || left[0];
-    room.bug = { id: b.id, what: b.what, breaks: b.breaks, example: b.example, subtle: b.subtle, tries: 0 };
-    addMsg({ r: "assistant", local: true, acts: [["bug:reveal", "Show me the bug"]], t: `**Spot the bug.** This query is *almost* right: one small change breaks it${b.subtle ? ", and it still gives the right answer on the sample data" : ""}.\n\`\`\`sql\n${b.sql}\n\`\`\`\n**What's wrong, and what data would expose it?** Answer in a sentence, or paste the fixed query and I'll check it. ${again ? `(You've seen every puzzle for this problem${all.length > 1 ? "; starting over" : ": this is the same one again, so try explaining it out loud"}.)` : `(${left.length} puzzle${left.length > 1 ? "s" : ""} left for this problem.)`}` });
+    room.bug = { id: b.id, what: b.what, breaks: b.breaks, example: b.example, subtle: b.subtle, sql: b.sql, tries: 0 };
+    addMsg({ r: "assistant", local: true, acts: [["bug:reveal", "Show me the bug"]], t: `**Spot the bug.** This query${dialectOf(cur) !== "postgres" ? " (in PostgreSQL)" : ""} is *almost* right: one small change breaks it${b.subtle ? ", and it still gives the right answer on the sample data" : ""}.\n\`\`\`sql\n${b.sql}\n\`\`\`\n**What's wrong, and what data would expose it?** Answer in a sentence, or paste the fixed query and I'll check it. ${again ? `(You've seen every puzzle for this problem${all.length > 1 ? "; starting over" : ": this is the same one again, so try explaining it out loud"}.)` : `(${left.length} puzzle${left.length > 1 ? "s" : ""} left for this problem.)`}` });
   }
   const slimCheck = (c) => ({
     ran: c.ran, ok: c.ok, error: c.error, errorHelp: c.errorHelp, timeout: c.timeout, colsNote: c.colsNote,
@@ -1159,6 +1282,10 @@
     let aiIntent = intent;
     if (intent === "iv-start") { room.ivStart = Date.now(); room.ivEnd = null; }
     if (intent === "iv-score" && room.ivStart && !room.ivEnd) room.ivEnd = Date.now();
+    // the clock also starts on the first message of an interview the learner just begins talking in
+    if (room.mode === "interviewer" && !room.ivStart && intent !== "iv-score") { room.ivStart = Date.now(); room.ivEnd = null; tickClock(); }
+    if (intent === "iv-score" || intent === "score") { recordScore(cur, room); refreshProfile(); }
+    tickClock();
     if (!intent && room.mode === "coach" && text) aiIntent = "approach";
     // deterministic tools: the coach decides, the model (if any) only presents it
     if (intent === "alt") {
@@ -1495,6 +1622,8 @@
         ${P.quiz.t ? `<div><b>${P.quiz.r}/${P.quiz.t}</b><span>quiz answers right</span></div>` : ""}
       </div>
       ${P.top.length ? `<h4>What trips you up most</h4><ul class="cprof-weak">${P.top.slice(0, 6).map((w) => `<li><b>${inlineMD(WEAK[w.k][0])}</b> <span class="muted">in ${w.n} problem${w.n > 1 ? "s" : ""}</span><div>${inlineMD(WEAK[w.k][1])}</div><div class="cprof-links">${w.ids.slice(0, 6).map(link).join(" · ")}</div></li>`).join("")}</ul>` : `<p>${P.tried ? "No repeated weak spots yet: nice." : "Check a few queries with the coach and your weak spots will show up here."}</p>`}
+      ${P.due.length ? `<h4>Due for review</h4><p class="cdlg-sub">Solved before: re-solve these from memory today. Spacing reviews out (1, 3, 7, 14, 30 days) is what makes a pattern stick.</p><ul class="cdlg-rooms">${P.due.slice(0, 10).map((d) => `<li>${link(d.id)} <span class="muted">solved ${d.ago} day${d.ago === 1 ? "" : "s"} ago · review ${d.reps}</span></li>`).join("")}</ul>` : ""}
+      ${P.rubric ? `<h4>Interview scores</h4><ul class="cprof-rub">${Object.entries(P.rubric.now).map(([k, v]) => { const t = P.rubric.trend; const f = t && t.from[k], to = t && t.to[k]; return `<li><span class="rk">${esc(k)}</span><span class="rbar" role="img" aria-label="${v} out of 5"><i style="width:${(v / 5) * 100}%"></i></span><b>${v}</b>${f != null && to != null && f !== to ? `<span class="muted">${f} → ${to}</span>` : ""}</li>`; }).join("")}</ul>${P.rubric.weakest ? `<p><b>Work on:</b> ${esc((RUBRIC.find((x) => x[0] === P.rubric.weakest.k) || [0, "Delivery: aim for 120–160 words a minute and swap filler words for a short pause."])[1])}</p>` : ""}<p class="cdlg-sub">Bars: your latest score on each problem (out of 5). Arrows: your first 3 scored sessions → your last 3. From ${P.rubric.n} session${P.rubric.n > 1 ? "s" : ""} of Score me / Score my explanation, estimated from what you said and checked.</p>` : ""}
       ${P.revisit.length ? `<h4>Worth another go</h4><ul class="cdlg-rooms">${P.revisit.slice(0, 10).map((r) => `<li>${link(r.id)} <span class="muted">${esc(r.why)}</span></li>`).join("")}</ul>` : ""}
       <div class="cdlg-act"><button type="button" class="btn" data-primary data-a="x">Close</button></div>`, { label: "My progress and weak spots", wide: true });
     D.el.addEventListener("cancel", () => D.close());
@@ -1646,6 +1775,22 @@
           refreshProfile();
           return;
         }
+        if (k.startsWith("fix:")) {
+          const [, what, ci] = k.split(":"), cm = room.msgs[+ci];
+          if (!cm || !cm.fix || busy || streaming) return;
+          if (what === "try") return putInTry(cm.fix.sql);
+          act.disabled = true;
+          addMsg({ r: "user", t: "Show me the change.", intent: "fix-show" });
+          cm.fixShown = true;
+          addMsg({ r: "assistant", t: fixShow(cm.fix), local: true, acts: [[`fix:try:${ci}`, "Put the fixed query in Try it"]] });
+          return;
+        }
+        if (k === "recall:start") {
+          addMsg({ r: "assistant", t: "**From memory.** Close the Solution tab and don't peek. Talk through it out loud as you go; the clock is running.", local: true, ui: true }, false);
+          setMode("interviewer");
+          return send("", { intent: "iv-start" });
+        }
+        if (k === "open:profile") return profileDialog();
         if (k === "bug:reveal") {
           if (!room.bug || busy || streaming) return toast(room.bug ? "One moment." : "That puzzle is already finished. Press Spot the bug for a new one.");
           addMsg({ r: "user", t: "Show me the bug.", intent: "bug-reveal" });
@@ -1690,6 +1835,8 @@
   function setMode(k) {
     if (room.mode === k) return;
     if (room.mode === "interviewer" && room.ivStart && !room.ivEnd) room.ivEnd = Date.now();
+    // coming back to the interview starts a new clock on the first message
+    if (k === "interviewer" && room.ivEnd) { room.ivStart = null; room.ivEnd = null; }
     room.mode = k; room.iv = 0;
     renderModes(); renderChips(); saveRoom(room); tickClock();
     const intro = { coach: "**Coach mode.** Tell me how you'd solve it, or press **Check my query**.", interviewer: "**Interviewer mode.** Press **Start the interview** when you're ready. Answer out loud with the mic for real practice.", talk: "**Talk track.** Ask for a script, or explain your approach and I'll rewrite it the way you'd say it in an interview." }[k];
@@ -1702,6 +1849,6 @@
   window.SQLM_COACH = {
     open, close, count: (id) => counts[id] || 0,
     // for tests
-    _: { guardSpoilers, similarity, extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, offlineHint, offlineExplain, offlineTerm, offlinePerf, offlineAlt, termsIn, isTermQ, quizQuestion, quizAnswer, bugJudge, voiceStats, deliveryNote, buildProfile, refreshProfile, historyLine, tickClock, pickChallenge, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, setLevel, level: () => lvl(), room: () => room },
+    _: { guardSpoilers, similarity, extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, offlineHint, offlineExplain, offlineTerm, offlinePerf, offlineAlt, termsIn, isTermQ, quizQuestion, quizAnswer, bugJudge, voiceStats, deliveryNote, buildProfile, refreshProfile, historyLine, tickClock, fixNote, fixShow, clipPair, dueInfo, rubricSummary, scoreRows, pickChallenge, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, setLevel, level: () => lvl(), room: () => room },
   };
 })();

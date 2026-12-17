@@ -81,6 +81,13 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     that breaks it** (its data, the expected and your output), **how your query ran step by step** (rows after
     each JOIN / WHERE / GROUP BY…) and **▶ Step through it visually**, which opens the step-through visualizer
     on your own query.
+  - **One change fixes it:** after a failed check, the coach tries single-token edits of *your* query
+    (`= NULL` → `IS NULL`, `JOIN` → `LEFT JOIN`, `ROW_NUMBER` → `DENSE_RANK`, `>` ↔ `>=`, adding
+    `COUNT(DISTINCT …)`, `OR … IS NULL`, `* 1.0`, flipped `ASC`/`DESC`, `IN`/`EXISTS` and more) and runs each one on the
+    sample and edge-case data. If one passes everything, it tells you where to look (Beginner and Intermediate:
+    the area and line; Expert: just "one token away" at first), and **Show me the change** reveals a before/after
+    diff you can put in *Try it*. Your next hint points at the same spot, and the AI is told the fix but asked to
+    guide you to it rather than give it away.
   - **Spot the bug** (Intermediate / Expert): the reference solution with one planted bug (`>` → `>=`,
     `LEFT JOIN` → `JOIN`, `DENSE_RANK` → `ROW_NUMBER`, a dropped `IS NULL`, `UNION ALL` → `UNION`…). Each
     puzzle is checked on the edge-case data first, so the bug really breaks something; subtle ones still pass
@@ -97,6 +104,11 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     `= NULL`, integer division, column names…), first-try accuracy, hints, bug and quiz scores, and the
     problems worth another go. The coach warns you when a new problem has a trap you've fallen into before,
     and when a failed check repeats one of your patterns.
+    - **Due for review:** solved problems come back 1, 3, 7, 14 and 30 days after each day you solved them.
+      Opening one offers **Start from memory** (Interviewer mode with the clock running).
+    - **Interview scores:** every *Score me* is kept, so you see each rubric area (Clarify, Plan, Correctness,
+      Communication, Testing, Optimisation, Delivery) over time and which one to work on. The AI is told your
+      weakest area too.
   - **Hints first:** if the AI writes out (nearly) the full solution without being asked, that code is folded
     behind "Show it anyway?". Your own queries are never folded.
   - Without WebGPU you get the built-in **offline coach**: the same query checks, progressive hints, edge
