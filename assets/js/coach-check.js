@@ -28,24 +28,222 @@ CREATE OR REPLACE FUNCTION compat.date_sub(a timestamp, i interval) RETURNS time
 CREATE OR REPLACE FUNCTION compat.curdate() RETURNS date LANGUAGE sql STABLE AS 'SELECT CURRENT_DATE';
 CREATE OR REPLACE FUNCTION compat.getdate() RETURNS timestamp LANGUAGE sql STABLE AS 'SELECT LOCALTIMESTAMP';
 CREATE OR REPLACE FUNCTION compat.len(a text) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT LENGTH(a)';
+CREATE OR REPLACE FUNCTION compat.round(a double precision, d int) RETURNS numeric LANGUAGE sql IMMUTABLE AS 'SELECT round(a::numeric, d)';
+CREATE OR REPLACE FUNCTION compat.bsum_sf(s bigint, b boolean) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT CASE WHEN b IS NULL THEN s ELSE COALESCE(s, 0) + b::int END';
+CREATE OR REPLACE AGGREGATE compat.sum(boolean) (SFUNC = compat.bsum_sf, STYPE = bigint);
+CREATE OR REPLACE FUNCTION compat.bavg_sf(s bigint[], b boolean) RETURNS bigint[] LANGUAGE sql IMMUTABLE AS 'SELECT CASE WHEN b IS NULL THEN s ELSE ARRAY[s[1] + b::int, s[2] + 1] END';
+CREATE OR REPLACE FUNCTION compat.bavg_ff(s bigint[]) RETURNS numeric LANGUAGE sql IMMUTABLE AS 'SELECT CASE WHEN s[2] = 0 THEN NULL ELSE s[1]::numeric / s[2] END';
+CREATE OR REPLACE AGGREGATE compat.avg(boolean) (SFUNC = compat.bavg_sf, STYPE = bigint[], FINALFUNC = compat.bavg_ff, INITCOND = '{0,0}');
 SET search_path TO public, compat;`;
 
-  function shim(sql) {
+  // MySQL / SQL Server → PostgreSQL. Paren-aware, so nested calls and arguments survive.
+  const maskQ = (sql) => sql.replace(/'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\//g, (m) => " ".repeat(m.length));
+  function closeParen(m, open) {
+    let d = 0;
+    for (let i = open; i < m.length; i++) { if (m[i] === "(") d++; else if (m[i] === ")" && --d === 0) return i; }
+    return -1;
+  }
+  function topSplit(text, sep) { // split on a top-level separator (comma) outside strings/parens
+    const m = maskQ(text), out = [];
+    let d = 0, a = 0;
+    for (let i = 0; i < m.length; i++) { if (m[i] === "(") d++; else if (m[i] === ")") d--; else if (!d && m[i] === sep) { out.push(text.slice(a, i).trim()); a = i + 1; } }
+    out.push(text.slice(a).trim());
+    return out;
+  }
+  // rewrite every NAME( … ) call, innermost/rightmost first; fn(args, inner) returns the replacement or null to keep it
+  function calls(s, name, fn) {
+    const re = new RegExp("(^|[^\\w.\"])(" + name + ")\\s*\\(", "gi");
+    const hits = [];
+    let x;
+    const m0 = maskQ(s);
+    while ((x = re.exec(m0))) hits.push(x.index + x[1].length);
+    for (let k = hits.length - 1; k >= 0; k--) {
+      const at = hits[k], m = maskQ(s), open = m.indexOf("(", at), close = closeParen(m, open);
+      if (open < 0 || close < 0) continue;
+      const inner = s.slice(open + 1, close), r = fn(topSplit(inner, ","), inner);
+      if (r != null) s = s.slice(0, at) + r + s.slice(close + 1);
+    }
+    return s;
+  }
+  const UNIT = { year: "year", yy: "year", yyyy: "year", quarter: "quarter", qq: "quarter", q: "quarter", month: "month", mm: "month", m: "month", week: "week", wk: "week", ww: "week", iso_week: "week", isowk: "week", isoww: "week", day: "day", dd: "day", d: "day", dayofyear: "day", dy: "day", y: "day", weekday: "day", dw: "day", hour: "hour", hh: "hour", minute: "minute", mi: "minute", n: "minute", second: "second", ss: "second", s: "second" };
+  const unitOf = (u) => UNIT[String(u || "").replace(/['"]/g, "").trim().toLowerCase()];
+  const ts = (x) => `CAST(${x} AS timestamp)`;
+  const MYFMT = { Y: "YYYY", y: "YY", m: "MM", c: "FMMM", d: "DD", e: "FMDD", b: "Mon", M: "FMMonth", H: "HH24", k: "FMHH24", h: "HH12", I: "HH12", i: "MI", s: "SS", S: "SS", p: "AM", W: "FMDay", a: "Dy", j: "DDD", "%": "%" };
+  const myFmt = (f) => f.replace(/%([A-Za-z%])/g, (m, k) => MYFMT[k] || m);
+  const netFmt = (f) => f.replace(/yyyy|yy|MMMM|MMM|MM|M|dddd|ddd|dd|d|HH|H|hh|h|mm|ss|tt/g, (t) => ({ yyyy: "YYYY", yy: "YY", MMMM: "FMMonth", MMM: "Mon", MM: "MM", M: "FMMM", dddd: "FMDay", ddd: "Dy", dd: "DD", d: "FMDD", HH: "HH24", H: "FMHH24", hh: "HH12", h: "FMHH12", mm: "MI", ss: "SS", tt: "AM" })[t]);
+  const lit = (a) => /^'(?:[^']|'')*'$/.test(a.trim());
+  function shim(sql, dialect) {
     const notes = [];
     let s = sql;
-    const rep = (re, to, note) => { if (re.test(s)) { s = s.replace(re, to); if (note && !notes.includes(note)) notes.push(note); } };
+    const note = (n) => { if (n && !notes.includes(n)) notes.push(n); };
+    const rep = (re, to, n) => { const m = maskQ(s); if (re.test(m) || (re.lastIndex = 0, re.test(s))) { const before = s; s = s.replace(re, to); if (s !== before) note(n); } re.lastIndex = 0; };
+    const fn = (name, f, n) => { const before = s; s = calls(s, name, f); if (s !== before) note(n); };
+    // identifiers: keep the case of an output alias (`Cancellation Rate`), fold the rest like PostgreSQL does
+    rep(/(\bAS\s+)`([^`]+)`/gi, (m, a, id) => a + '"' + id + '"', "backtick identifiers");
     rep(/`([^`]+)`/g, (m, id) => '"' + id.toLowerCase() + '"', "backtick identifiers");
-    rep(/\[([A-Za-z_][A-Za-z0-9_ ]*)\]/g, (m, id) => '"' + id.toLowerCase() + '"', "[bracket] identifiers");
+    rep(/(\bAS\s+)\[([^\]]+)\]/gi, (m, a, id) => a + '"' + id + '"', "[bracket] identifiers");
+    if (!/\bLIKE\s+'[^']*\[/i.test(s)) rep(/\[([A-Za-z_][A-Za-z0-9_ ]*)\]/g, (m, id) => '"' + id.toLowerCase() + '"', "[bracket] identifiers");
+    else s = s.replace(/'(?:[^']|'')*'|\[([A-Za-z_][A-Za-z0-9_ ]*)\]/g, (m, id) => (id ? '"' + id.toLowerCase() + '"' : m));
     rep(/\bLIMIT\s+(\d+)\s*,\s*(\d+)/gi, "LIMIT $2 OFFSET $1", "LIMIT a, b");
-    rep(/\bINTERVAL\s+(-?\d+)\s+(DAY|MONTH|YEAR|HOUR|MINUTE|SECOND|WEEK)S?\b/gi, "INTERVAL '$1 $2'", "INTERVAL n DAY");
-    rep(/\bISNULL\s*\(/gi, "COALESCE(", "ISNULL()");
-    rep(/\bSELECT\s+TOP\s*\(?\s*(\d+)\s*\)?\s+([\s\S]*?)(;?\s*)$/i, (m, n, rest, end) => /\bLIMIT\b/i.test(rest) ? m : `SELECT ${rest} LIMIT ${n}${end}`, "SELECT TOP n");
-    rep(/\bSEPARATOR\s+('[^']*')\s*\)/gi, ", $1)", null);
-    rep(/\bGROUP_CONCAT\s*\(\s*(DISTINCT\s+)?([^,()]+?)\s*(ORDER BY [^,()]+?)?\s*,\s*('[^']*')\s*\)/gi,
-      (m, d, e, o, sep) => `STRING_AGG(${d || ""}(${e})::text, ${sep}${o ? " " + o : ""})`, "GROUP_CONCAT");
-    rep(/\bGROUP_CONCAT\s*\(\s*(DISTINCT\s+)?([^()]+?)\s*(ORDER BY [^()]+?)?\s*\)/gi,
-      (m, d, e, o) => `STRING_AGG(${d || ""}(${e})::text, ','${o ? " " + o : ""})`, "GROUP_CONCAT");
+    rep(/\bINTERVAL\s+(-?\d+)\s+(DAY|MONTH|YEAR|HOUR|MINUTE|SECOND|WEEK|QUARTER)S?\b/gi, "INTERVAL '$1 $2'", "INTERVAL n DAY");
+    rep(/\bINTERVAL\s+([A-Za-z_]\w*\s*\([^()]*\)(?:\s+OVER\s*\([^()]*\))?|[A-Za-z_][\w.]*)\s+(DAY|MONTH|YEAR|HOUR|MINUTE|SECOND|WEEK)S?\b/gi, "(($1) * INTERVAL '1 $2')", "INTERVAL expr DAY");
+    rep(/<=>/g, " IS NOT DISTINCT FROM ", "<=> (null-safe =)");
+    rep(/\bAS\s+(?:UN)?SIGNED(\s+INTEGER)?\b/gi, "AS int", "CAST AS SIGNED");
+    rep(/\bAS\s+(?:DATETIME2?|SMALLDATETIME)\b/gi, "AS timestamp", "DATETIME");
+    rep(/\bAS\s+NVARCHAR\b/gi, "AS varchar", null);
+    rep(/\bCOLLATE\s+(?:"[^"]+"|\w*(?:_C[SI]_A[SI]|utf8\w*|_bin)\w*)/gi, "", "COLLATE (dropped; PostgreSQL compares case-sensitively)");
+    rep(/\bCROSS\s+APPLY\b/gi, "CROSS JOIN LATERAL", "CROSS APPLY");
+    rep(/\b(ISNULL|NVL)\s*\(/gi, "COALESCE(", "ISNULL()");
+    // SQL Server LIKE '[a-z]%' character classes → SIMILAR TO
+    rep(/\b(NOT\s+)?LIKE\s+('(?:[^']|'')*\[(?:[^']|'')*')/gi, (m, not, pat) => `${not || ""}SIMILAR TO ${pat.replace(/[|*+?{}()]/g, "\\$&")}`, "LIKE '[…]' patterns");
+    // date and time functions
+    fn("DATEADD", (a) => a.length === 3 && unitOf(a[0]) ? `(${ts(a[2])} + (${a[1]}) * INTERVAL '${/^q/i.test(a[0]) ? "3 month" : "1 " + unitOf(a[0])}')` : null, "DATEADD");
+    fn("DATEDIFF", (a) => {
+      if (a.length === 2) return `(CAST(${a[0]} AS date) - CAST(${a[1]} AS date))`;
+      const u = a.length === 3 && unitOf(a[0]);
+      if (!u) return null;
+      const A = ts(a[1]), B = ts(a[2]);
+      if (u === "year") return `(EXTRACT(YEAR FROM ${B}) - EXTRACT(YEAR FROM ${A}))::int`;
+      if (u === "quarter") return `((EXTRACT(YEAR FROM ${B}) - EXTRACT(YEAR FROM ${A})) * 4 + EXTRACT(QUARTER FROM ${B}) - EXTRACT(QUARTER FROM ${A}))::int`;
+      if (u === "month") return `((EXTRACT(YEAR FROM ${B}) - EXTRACT(YEAR FROM ${A})) * 12 + EXTRACT(MONTH FROM ${B}) - EXTRACT(MONTH FROM ${A}))::int`;
+      if (u === "week") return `((CAST(date_trunc('week', ${B} + INTERVAL '1 day') AS date) - CAST(date_trunc('week', ${A} + INTERVAL '1 day') AS date)) / 7)`;
+      if (u === "day") return `(CAST(${B} AS date) - CAST(${A} AS date))`;
+      const sec = { hour: 3600, minute: 60, second: 1 }[u];
+      return `(EXTRACT(EPOCH FROM (date_trunc('${u}', ${B}) - date_trunc('${u}', ${A}))) / ${sec})::bigint`;
+    }, "DATEDIFF");
+    fn("TIMESTAMPDIFF", (a) => {
+      const u = a.length === 3 && unitOf(a[0]);
+      if (!u) return null;
+      const A = ts(a[1]), B = ts(a[2]);
+      if (u === "year") return `EXTRACT(YEAR FROM age(${B}, ${A}))::int`;
+      if (u === "month" || u === "quarter") return `((EXTRACT(YEAR FROM age(${B}, ${A})) * 12 + EXTRACT(MONTH FROM age(${B}, ${A})))${u === "quarter" ? " / 3" : ""})::int`;
+      const sec = { week: 604800, day: 86400, hour: 3600, minute: 60, second: 1 }[u];
+      return `TRUNC(EXTRACT(EPOCH FROM (${B} - ${A})) / ${sec})::bigint`;
+    }, "TIMESTAMPDIFF");
+    fn("DATEPART", (a) => {
+      const k = String(a[0] || "").toLowerCase().replace(/['"]/g, ""), f = { weekday: "dow", dw: "dow", dayofyear: "doy", dy: "doy", y: "doy", iso_week: "week", isowk: "week", isoww: "week" }[k] || unitOf(k);
+      return a.length === 2 && f ? `(CAST(EXTRACT(${f} FROM ${ts(a[1])}) AS int)${f === "dow" ? " + 1" : ""})` : null;
+    }, "DATEPART");
+    fn("DATENAME", (a) => a.length === 2 && /^(month|mm|m)$/i.test(a[0]) ? `to_char(${ts(a[1])}, 'FMMonth')` : a.length === 2 && /^(weekday|dw)$/i.test(a[0]) ? `to_char(${ts(a[1])}, 'FMDay')` : null, "DATENAME");
+    fn("DATETRUNC", (a) => a.length === 2 && unitOf(a[0]) ? `date_trunc('${unitOf(a[0])}', ${ts(a[1])})` : null, "DATETRUNC");
+    fn("EOMONTH", (a) => a.length === 1 ? `CAST(date_trunc('month', ${ts(a[0])}) + INTERVAL '1 month - 1 day' AS date)` : null, "EOMONTH");
+    fn("LAST_DAY", (a) => a.length === 1 ? `CAST(date_trunc('month', ${ts(a[0])}) + INTERVAL '1 month - 1 day' AS date)` : null, "LAST_DAY");
+    fn("WEEKDAY", (a) => a.length === 1 ? `(CAST(EXTRACT(ISODOW FROM ${ts(a[0])}) AS int) - 1)` : null, "WEEKDAY");
+    fn("DAYOFWEEK", (a) => a.length === 1 ? `(CAST(EXTRACT(DOW FROM ${ts(a[0])}) AS int) + 1)` : null, "DAYOFWEEK");
+    fn("DAYOFMONTH", (a) => a.length === 1 ? `CAST(EXTRACT(DAY FROM ${ts(a[0])}) AS int)` : null, null);
+    fn("QUARTER", (a) => a.length === 1 ? `CAST(EXTRACT(QUARTER FROM ${ts(a[0])}) AS int)` : null, null);
+    fn("DAYNAME", (a) => a.length === 1 ? `to_char(${ts(a[0])}, 'FMDay')` : null, null);
+    fn("MONTHNAME", (a) => a.length === 1 ? `to_char(${ts(a[0])}, 'FMMonth')` : null, null);
+    fn("DATE_FORMAT", (a) => a.length === 2 && lit(a[1]) ? `to_char(${ts(a[0])}, ${myFmt(a[1])})` : null, "DATE_FORMAT");
+    fn("FORMAT", (a) => a.length === 2 && lit(a[1]) && /[yMdHhms]/.test(a[1]) ? `to_char(${ts(a[0])}, ${netFmt(a[1])})` : null, "FORMAT(date, …)");
+    // other functions
+    fn("IIF", (a) => a.length === 3 ? `(CASE WHEN ${a[0]} THEN ${a[1]} ELSE ${a[2]} END)` : null, "IIF()");
+    fn("IF", (a) => a.length === 3 ? `(CASE WHEN ${a[0]} THEN ${a[1]} ELSE ${a[2]} END)` : null, null);
+    fn("CHARINDEX", (a) => a.length === 2 ? `POSITION(${a[0]} IN ${a[1]})` : null, "CHARINDEX");
+    fn("LOCATE", (a) => a.length === 2 ? `POSITION(${a[0]} IN ${a[1]})` : null, "LOCATE");
+    fn("INSTR", (a) => a.length === 2 ? `POSITION(${a[1]} IN ${a[0]})` : null, "INSTR");
+    fn("SUBSTRING_INDEX", (a) => {
+      if (a.length !== 3 || !/^-?\d+$/.test(a[2])) return null;
+      const n = +a[2], arr = `string_to_array(${a[0]}, ${a[1]})`;
+      return n > 0 ? `array_to_string((${arr})[1:${n}], ${a[1]})` : `array_to_string((${arr})[array_length(${arr}, 1) - ${-n - 1}:], ${a[1]})`;
+    }, "SUBSTRING_INDEX");
+    fn("CONVERT", (a) => {
+      if (a.length < 2) return null;
+      const T = (t) => t.replace(/^n?varchar\b/i, "varchar").replace(/^datetime2?\b|^smalldatetime\b/i, "timestamp").replace(/^(un)?signed(\s+integer)?$/i, "bigint").replace(/^char$/i, "text");
+      if (/^(n?varchar|n?char|date|datetime2?|smalldatetime|time|int|bigint|float|real|decimal|numeric|money)\b/i.test(a[0])) return `CAST(${a[1]} AS ${T(a[0])})`;
+      if (a.length === 2 && /^(date|datetime|time|char|signed|unsigned|decimal|binary)\b/i.test(a[1])) return `CAST(${a[0]} AS ${T(a[1])})`;
+      return null;
+    }, "CONVERT()");
+    fn("GROUP_CONCAT", (a, inner) => {
+      const m = maskQ(inner);
+      let body = inner, sep = "','", order = "";
+      const si = m.search(/\bSEPARATOR\b/i);
+      if (si >= 0) { sep = inner.slice(si + 9).trim(); body = inner.slice(0, si); }
+      const oi = maskQ(body).search(/\bORDER\s+BY\b/i);
+      if (oi >= 0) { order = body.slice(oi).replace(/^ORDER\s+BY\s+/i, "").trim(); body = body.slice(0, oi); }
+      const dist = /^\s*DISTINCT\b/i.test(body);
+      if (dist) body = body.replace(/^\s*DISTINCT\s+/i, "");
+      const parts = topSplit(body.trim(), ","), e = parts.length > 1 ? `CONCAT(${parts.join(", ")})` : parts[0];
+      let ord = "";
+      if (order) {
+        const oe = order.replace(/\s+(ASC|DESC)\s*$/i, "").trim(), dir = (/\s(ASC|DESC)\s*$/i.exec(order) || [""])[0];
+        ord = !dist ? ` ORDER BY ${order}` : oe.toLowerCase() === e.trim().toLowerCase() ? ` ORDER BY CAST(${e} AS text)${dir}` : "";
+      }
+      return `STRING_AGG(${dist ? "DISTINCT " : ""}CAST(${e} AS text), ${sep}${ord})`;
+    }, "GROUP_CONCAT");
+    // STRING_AGG(x, ',') WITHIN GROUP (ORDER BY y)  →  STRING_AGG(x, ',' ORDER BY y)
+    for (let k = 0; k < 10; k++) {
+      const m = maskQ(s), w = /\)\s*WITHIN\s+GROUP\s*\(\s*ORDER\s+BY\b/i.exec(m);
+      if (!w) break;
+      const c1 = w.index, o2 = m.indexOf("(", c1 + 1), c2 = closeParen(m, o2);
+      let d = 0, o1 = -1;
+      for (let i = c1; i >= 0; i--) { if (m[i] === ")") d++; else if (m[i] === "(" && --d === 0) { o1 = i; break; } }
+      if (o1 < 0 || c2 < 0 || !/STRING_AGG\s*$/i.test(m.slice(0, o1))) break;
+      const args = topSplit(s.slice(o1 + 1, c1), ","), ord = s.slice(o2 + 1, c2).trim();
+      s = s.slice(0, o1 + 1) + `CAST(${args[0]} AS text), ${args.slice(1).join(", ")} ${ord})` + s.slice(c2 + 1);
+      note("STRING_AGG … WITHIN GROUP");
+    }
+    // PERCENTILE_CONT(p) WITHIN GROUP (ORDER BY x) OVER () → the plain aggregate (PostgreSQL has no window form)
+    rep(/(\bPERCENTILE_(?:CONT|DISC)\s*\([^()]*\)\s*WITHIN\s+GROUP\s*\([^()]*\))\s*OVER\s*\(\s*\)/gi, "$1", "PERCENTILE_CONT … OVER ()");
+    // SELECT TOP n anywhere (subqueries too) → LIMIT n / FETCH FIRST n ROWS WITH TIES at the end of that query
+    for (let k = 0; k < 10; k++) {
+      const m = maskQ(s), t = /\bSELECT\s+(DISTINCT\s+)?TOP\s*\(?\s*(\d+)\s*\)?(\s+PERCENT)?(\s+WITH\s+TIES)?\s+/i.exec(m);
+      if (!t || t[3]) break;
+      let d = 0, end = m.length;
+      for (let i = t.index; i < m.length; i++) { if (m[i] === "(") d++; else if (m[i] === ")") { if (d === 0) { end = i; break; } d--; } else if (m[i] === ";" && d === 0) { end = i; break; } }
+      const tail = t[4] ? ` FETCH FIRST ${t[2]} ROWS WITH TIES` : ` LIMIT ${t[2]}`;
+      const body = s.slice(t.index + t[0].length, end).replace(/\s+$/, "");
+      s = s.slice(0, t.index) + `SELECT ${t[1] || ""}` + body + tail + s.slice(t.index + t[0].length + s.slice(t.index + t[0].length, end).length);
+      note("SELECT TOP n");
+    }
+    // a CTE that reads itself needs WITH RECURSIVE in PostgreSQL
+    if (/^\s*WITH\s+(?!RECURSIVE\b)/i.test(maskQ(s))) {
+      const m = maskQ(s), re = /([A-Za-z_]\w*)\s*(?:\([^()]*\))?\s+AS\s*\(/gi;
+      let c, rec = false;
+      while ((c = re.exec(m))) { const o = m.indexOf("(", c.index + c[1].length + (c[0].length - c[1].length) - 1), e = closeParen(m, o); if (e > 0 && new RegExp("\\b" + c[1] + "\\b", "i").test(m.slice(o, e))) { rec = true; break; } }
+      if (rec) { const at = maskQ(s).search(/\bWITH\b/i); s = s.slice(0, at) + s.slice(at).replace(/^WITH\s+/i, "WITH RECURSIVE "); note("recursive CTE without RECURSIVE"); }
+    }
+    // DELETE a FROM t a JOIN t2 b ON … [WHERE …]  →  DELETE FROM t a USING t2 b WHERE …
+    rep(/^\s*DELETE\s+(\w+)\s+FROM\s+(\w+)\s+(?:AS\s+)?(\w+)\s+(?:INNER\s+)?JOIN\s+([\s\S]+?)\s+ON\s+([\s\S]+?)(?:\s+WHERE\s+([\s\S]+?))?\s*(;?)\s*$/i,
+      (m, a, t, al, j, on, w, semi) => (a.toLowerCase() === al.toLowerCase() ? `DELETE FROM ${t} ${al} USING ${j} WHERE (${on})${w ? ` AND (${w})` : ""}${semi}` : m), "DELETE a FROM … JOIN");
+    void dialect;
     return { sql: s, notes };
+  }
+  // MySQL's / always gives a decimal (7 / 2 = 3.5); PostgreSQL and SQL Server truncate integers
+  function mysqlDiv(sql) {
+    const m = maskQ(sql).replace(/"[^"]*"/g, (x) => " ".repeat(x.length));
+    if (!/\//.test(m)) return sql;
+    // the operand after each /: (…), name(…) [OVER (…)], or a name/number
+    const operand = (i) => {
+      let j = i;
+      while (/\s/.test(m[j] || "")) j++;
+      const a = j;
+      if (m[j] === "(") { const c = closeParen(m, j); return c < 0 ? null : [a, c + 1]; }
+      const w = /^[-+]?[A-Za-z_0-9.]+/.exec(m.slice(j));
+      if (!w) return null;
+      j += w[0].length;
+      let k = j; while (/\s/.test(m[k] || "")) k++;
+      if (m[k] === "(") { const c = closeParen(m, k); if (c < 0) return null; j = c + 1; const o = /^\s*OVER\s*\(/i.exec(m.slice(j)); if (o) { const c2 = closeParen(m, j + o[0].length - 1); if (c2 > 0) j = c2 + 1; } }
+      return [a, j];
+    };
+    let out = "", i = 0;
+    while (i < sql.length) {
+      if (m[i] !== "/") { out += sql[i++]; continue; }
+      const r = operand(i + 1);
+      if (!r) { out += "* 1.0 /"; i++; continue; }
+      out += `* 1.0 / NULLIF(${sql.slice(r[0], r[1])}, 0)`;
+      i = r[1];
+    }
+    return out;
+  }
+  // PostgreSQL wants DISTINCT/UNION ORDER BY on output columns: sort the finished result instead
+  function wrapOrder(sql) {
+    const m = maskQ(sql);
+    let d = 0, at = -1;
+    for (let i = 0; i < m.length; i++) { if (m[i] === "(") d++; else if (m[i] === ")") d--; else if (!d && /^ORDER\s+BY\b/i.test(m.slice(i, i + 12)) && /\W/.test(m[i - 1] || " ")) at = i; }
+    if (at < 0) return null;
+    const ord = sql.slice(at).replace(/^ORDER\s+BY\s+/i, "").replace(/;\s*$/, "").replace(/\b[A-Za-z_]\w*\.(?=[A-Za-z_"])/g, "");
+    return { wrapped: `SELECT * FROM (${sql.slice(0, at)}) AS _q ORDER BY ${ord}`, dropped: sql.slice(0, at) };
   }
 
   /* ---------------- running ---------------- */
@@ -56,14 +254,34 @@ SET search_path TO public, compat;`;
       return seed && seed.check ? LAB().q(db, seed.check) : r;
     });
   }
-  // run the learner's SQL; on a PostgreSQL error retry with the shim
-  async function runMine(seed, sql) {
-    try { return { res: await runOn(seed, sql, false), sql, notes: [] }; }
-    catch (e1) {
-      const sh = shim(sql);
-      try { return { res: await runOn(seed, sh.sql, true), sql: sh.sql, notes: sh.notes.length ? sh.notes : ["MySQL helper functions"] }; }
-      catch (e2) { return { err: e1.message || String(e1) }; }
+  // run the learner's SQL; on a PostgreSQL error retry translated from MySQL / SQL Server (with helper functions).
+  // With dialect "mysql", / is MySQL's decimal division. `compat` (from an earlier run) skips straight to helpers.
+  async function runMine(seed, sql, dialect, compat) {
+    const notes = [], orig = sql;
+    if (dialect === "mysql") { const d = mysqlDiv(sql); if (d !== sql) { sql = d; notes.push("MySQL / (decimal division)"); } }
+    if (compat) { try { return { res: await runOn(seed, sql, true), sql, notes, compat: true }; } catch (e) { return { err: e.message || String(e) }; } }
+    const portable = async (out) => {
+      if (sql === orig || out.err) return out;
+      try { const raw = await runOn(seed, out.compat ? shim(orig, dialect).sql : orig, !!out.compat); if (!LAB().sameResult(raw, out.res)) out.divDiffers = true; } catch (e) { /* the raw form doesn't run: nothing to compare */ }
+      return out;
+    };
+    let e1;
+    try { return await portable({ res: await runOn(seed, sql, false), sql, notes }); }
+    catch (e) { e1 = e.message || String(e); }
+    const sh = shim(sql, dialect), m = maskQ(sh.sql), used = [];
+    (m.match(/\b(IFNULL|IF|YEAR|MONTH|DAY|DATE_ADD|DATE_SUB|CURDATE|GETDATE|LEN)\s*\(/gi) || []).forEach((x) => { const n = x.replace(/\s*\($/, "").toUpperCase() + "()"; if (!used.includes(n)) used.push(n); });
+    if (/\b(SUM|AVG)\s*\((?:(?!\bCASE\b)[^()])*?(=|<>|!=|<|>)/i.test(m)) used.push("SUM/AVG of a condition");
+    if (/\bROUND\s*\(\s*CAST\s*\([^()]*AS\s+(FLOAT|REAL|DOUBLE)/i.test(m)) used.push("ROUND(float, n)");
+    const all = notes.concat(sh.notes, used.filter((u) => !sh.notes.includes(u)));
+    if (!all.length) all.push("MySQL/SQL Server helper functions");
+    let e2;
+    try { return await portable({ res: await runOn(seed, sh.sql, true), sql: sh.sql, notes: all, compat: true }); } catch (e) { e2 = e.message || String(e); }
+    if (/ORDER BY expressions must appear in select list|invalid UNION\/INTERSECT\/EXCEPT ORDER BY/i.test(e2)) {
+      const w = wrapOrder(sh.sql);
+      if (w) for (const q of [w.wrapped, w.dropped]) { try { return { res: await runOn(seed, q, true), sql: q, notes: all.concat(["ORDER BY moved outside DISTINCT/UNION"]), compat: true }; } catch (e) { /* next */ } }
     }
+    // MySQL/SQL Server users: the error after translation is the real one; PostgreSQL users: their own error
+    return { err: dialect && dialect !== "postgres" ? e2 : e1 };
   }
   const tryRun = async (seed, sql) => { try { return { res: await runOn(seed, sql, false) }; } catch (e) { return { err: e.message || String(e) }; } };
 
@@ -374,7 +592,8 @@ SET search_path TO public, compat;`;
 
   /* ---------------- trace: what each step did on the sample data ---------------- */
   const untag = (h) => String(h || "").replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
-  async function trace(sql, seed, budgetMs) {
+  const withDB = (seed, compat, fn) => LAB().withData(seed, async (db) => { if (compat) await db.exec(COMPAT_SQL); return fn(db); });
+  async function trace(sql, seed, budgetMs, compat) {
     const ST = root.SQLM_STEPS;
     if (!ST || !seed) return null;
     let stages;
@@ -384,7 +603,7 @@ SET search_path TO public, compat;`;
     for (const st of stages.slice(0, 16)) {
       if (Date.now() - t0 > (budgetMs || 3000)) { out.push({ title: "…", note: "(stopped: trace took too long)" }); break; }
       let v = null;
-      try { const d = await LAB().withData(seed, (db) => ST.compute(db, st)); v = ST.view(st, d); } catch (e) { v = { note: "error: " + (e.message || e) }; }
+      try { const d = await withDB(seed, compat, (db) => ST.compute(db, st)); v = ST.view(st, d); } catch (e) { v = { note: "error: " + (e.message || e) }; }
       const ex = untag((v && v.explain) || st.explain).replace(/Hover[^.]*\.\s*/g, "").replace(/Click[^.]*\.\s*/g, "");
       out.push({ kind: st.kind, sec: st.sec || "", title: untag(st.title), note: untag(v && v.note), explain: ex.length > 260 ? ex.slice(0, 257).replace(/\s\S*$/, "") + "…" : ex });
     }
@@ -392,7 +611,7 @@ SET search_path TO public, compat;`;
   }
   // "Where did my row go?": follow one value of a missing row through the
   // query's FROM/JOIN and WHERE steps and name the first one that drops it
-  async function journey(sql, seed, missingKeys, extraKeys) {
+  async function journey(sql, seed, missingKeys, extraKeys, compat) {
     const ST = root.SQLM_STEPS, N = LAB().norm;
     if (!ST || !seed || !missingKeys || !missingKeys.length) return null;
     let stages;
@@ -416,7 +635,7 @@ SET search_path TO public, compat;`;
       else if (st.kind === "where" && st.from && st.where) q = `${st.P || ""}SELECT * FROM ${st.from} WHERE ${st.where}`;
       if (!q) { steps.push({ kind: st.kind, sec: st.sec || "", title: untag(st.title), skip: true }); continue; }
       let r;
-      try { r = await LAB().withData(seed, (db) => LAB().q(db, q)); } catch (e) { return null; }
+      try { r = await withDB(seed, compat, (db) => LAB().q(db, q)); } catch (e) { return null; }
       const h = has(r);
       steps.push({ kind: st.kind, sec: st.sec || "", title: untag(st.title), has: h, n: r.rows.length });
       if (st.kind === "input") { present = present || h; continue; }
@@ -433,7 +652,7 @@ SET search_path TO public, compat;`;
   // column of the data) through the FROM/JOIN/WHERE steps. A JOIN that makes
   // more rows for one key than any single table has is a fan-out (double
   // counting); a key that shouldn't be in the answer at all was never filtered.
-  async function extraTrace(sql, seed, res, extraKeys, expect) {
+  async function extraTrace(sql, seed, res, extraKeys, expect, compat) {
     const ST = root.SQLM_STEPS, N = LAB().norm;
     if (!ST || !seed || !extraKeys || !extraKeys.length || !res) return null;
     let stages;
@@ -465,7 +684,7 @@ SET search_path TO public, compat;`;
       else if (st.kind === "where" && st.from && st.where) q = `${st.P || ""}SELECT * FROM ${st.from} WHERE ${st.where}`;
       if (!q) continue;
       let r;
-      try { r = await LAB().withData(seed, (db) => LAB().q(db, q)); } catch (e) { return null; }
+      try { r = await withDB(seed, compat, (db) => LAB().q(db, q)); } catch (e) { return null; }
       const n = count(r);
       steps.push({ kind: st.kind, sec: st.sec || "", title: untag(st.title), n });
       if (st.kind === "input") maxIn = Math.max(maxIn, n);
@@ -678,11 +897,11 @@ SET search_path TO public, compat;`;
     return out.slice(0, max || 60);
   }
   // fast pass/fail: sample data first (most candidates fail there), then every edge case
-  async function passesAll(id, seed, refs, sql) {
+  async function passesAll(id, seed, refs, sql, dialect) {
     const S = LAB().sameResult, V = await validVariants(id, seed, refs, 10);
-    const mine = await runMine(seed, sql);
+    const mine = await runMine(seed, sql, dialect);
     if (mine.err || !S(mine.res, V.base)) return false;
-    for (const v of V.list) { const r = await runMine(v.seed, mine.sql); if (r.err || !S(r.res, v.expect)) return false; }
+    for (const v of V.list) { const r = await runMine(v.seed, mine.sql, null, mine.compat); if (r.err || !S(r.res, v.expect)) return false; }
     return true;
   }
   async function oneFix(args) {
@@ -694,7 +913,7 @@ SET search_path TO public, compat;`;
     for (const c of cands) {
       if (Date.now() - t0 > budget) return { fix: null, tried, total: cands.length, ms: Date.now() - t0, outOfTime: true };
       tried++;
-      if (!(await passesAll(id, seed, refs, c.sql))) continue;
+      if (!(await passesAll(id, seed, refs, c.sql, args.dialect))) continue;
       const ls = sql.slice(0, c.at).split("\n").length, lines = sql.split("\n"), fl = c.sql.split("\n");
       return { fix: { id: c.id, area: c.area, what: c.what, line: ls, lines: lines.length, before: lines[ls - 1].trim(), after: (fl[ls - 1] || "").trim(), token: c.len ? sql.substr(c.at, c.len) : "", rep: c.rep, insert: !c.len, sql: c.sql }, tried, total: cands.length, ms: Date.now() - t0 };
     }
@@ -704,16 +923,24 @@ SET search_path TO public, compat;`;
   /* ---------------- the full check ---------------- */
   // args: { id, sql, refs: [postgres sql...], seed, task }
   async function check(args) {
-    const { id, sql, refs, seed } = args;
+    const { id, sql, refs, seed, dialect } = args;
     const t0 = Date.now();
     const tsCols = seed ? seed.tables.flatMap((t) => t.cols.filter((c) => c[1] === "ts").map((c) => c[0])) : [];
     const task = args.task || "";
     const out = { ran: false, lint: lint(sql, { ref: refs && refs[0], tsCols, wantsOrder: /\b(order(ed)? by|sorted|ascending|descending)\b/i.test(task), allowStar: /\b(delete|update|all columns)\b/i.test(task) }) };
     if (!seed || !refs || !refs.length) { out.note = "This exercise has no sample data, so the query wasn't run."; return out; }
-    const mine = await runMine(seed, sql);
+    const mine = await runMine(seed, sql, dialect);
     out.ran = true;
-    if (mine.err) { out.error = mine.err; out.errorHelp = explainError(mine.err); out.ms = Date.now() - t0; return out; }
+    if (mine.err) {
+      out.error = mine.err; out.errorHelp = explainError(mine.err);
+      if (dialect && dialect !== "postgres" && /\bCREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:FUNCTION|PROCEDURE|PROC|TRIGGER)\b|^\s*DELIMITER\b/im.test(sql))
+        out.errorHelp = `This is ${dialect === "mysql" ? "MySQL" : "SQL Server"} procedural code (functions, procedures and triggers differ the most between databases), and the checker runs PostgreSQL in your browser, so it can't run it. Compare your logic with the solution in your dialect, or write the PostgreSQL version to check it here.`;
+      out.ms = Date.now() - t0; return out;
+    }
     out.shim = mine.notes;
+    out.dialect = dialect || "postgres";
+    if (dialect === "mysql") out.lint = out.lint.filter((l) => l.id !== "int-div"); // MySQL's / is decimal; the portability tip covers it
+    if (mine.divDiffers) out.divDiffers = true;
     out.ranSql = mine.sql;
     const V = await validVariants(id, seed, refs, 10);
     const S = LAB().sameResult;
@@ -721,11 +948,11 @@ SET search_path TO public, compat;`;
     out.colsNote = colsNote(mine.res, V.base);
     if (!out.base.ok && mine.res.cols.length === V.base.cols.length) Object.assign(out.base, rowDiff(mine.res, V.base));
     if (!out.base.ok && !out.colsNote) out.valueDiff = valueDiff(mine.res, V.base);
-    if (!out.base.ok && out.base.extraN && !out.colsNote) { try { out.extraTrace = await extraTrace(mine.sql, seed, mine.res, out.base.extra, V.base); } catch (e) { out.extraTrace = null; } }
-    if (!out.base.ok && out.base.missingN && !(out.extraTrace && out.extraTrace.type === "fanout")) { try { out.journey = await journey(mine.sql, seed, out.base.missing, out.base.extra); } catch (e) { out.journey = null; } }
+    if (!out.base.ok && out.base.extraN && !out.colsNote) { try { out.extraTrace = await extraTrace(mine.sql, seed, mine.res, out.base.extra, V.base, mine.compat); } catch (e) { out.extraTrace = null; } }
+    if (!out.base.ok && out.base.missingN && !(out.extraTrace && out.extraTrace.type === "fanout")) { try { out.journey = await journey(mine.sql, seed, out.base.missing, out.base.extra, mine.compat); } catch (e) { out.journey = null; } }
     out.variants = [];
     for (const v of V.list) {
-      const r = await runMine(v.seed, mine.sql);
+      const r = await runMine(v.seed, mine.sql, null, mine.compat);
       const ok = !r.err && S(r.res, v.expect);
       out.variants.push({ kind: v.kind, label: v.label, ok, err: r.err || null, mineRows: r.res ? r.res.rows.length : null, expRows: v.expect.rows.length });
       if (!ok && !out.example) {
@@ -735,8 +962,8 @@ SET search_path TO public, compat;`;
     }
     out.confidence = V.refsAgree >= 2 ? "high" : "medium";
     out.ok = out.base.ok && out.variants.every((v) => v.ok);
-    const compat = mine.sql !== sql;
-    out.trace = await trace(mine.sql, seed, 3000);
+    const compat = !!mine.compat;
+    out.trace = await trace(mine.sql, seed, 3000, mine.compat);
     out.plan = await explainPlan(mine.sql, seed, compat);
     out.perf = perfReview(sql, seed, out.plan);
     out.indexes = indexIdeas(sql, seed);
@@ -769,6 +996,9 @@ SET search_path TO public, compat;`;
     const L = [];
     if (r.error) { L.push(`Running the learner's query FAILED with: ${r.error}`); if (r.errorHelp) L.push(`Meaning: ${r.errorHelp}`); }
     else if (r.ran) {
+      const dn = { mysql: "MySQL", sqlserver: "SQL Server", postgres: "PostgreSQL" }[r.dialect] || "PostgreSQL";
+      if (r.shim && r.shim.length) L.push(r.dialect && r.dialect !== "postgres" ? `The learner writes ${dn}; it was translated to run (${r.shim.join(", ")}). Judge it as ${dn}; don't call those constructs errors.` : `The query uses MySQL/SQL Server syntax (${r.shim.join(", ")}) that real PostgreSQL rejects; it was translated to check the logic. Mention the PostgreSQL form.`);
+      if (r.divDiffers) L.push("Its / relies on MySQL's decimal division: in PostgreSQL/SQL Server integer / integer truncates and the numbers would differ. Worth a portability remark (multiply by 1.0).");
       L.push(r.base.ok ? "On the sample data the query returns exactly the expected rows." :
         `On the sample data the result is WRONG: ${r.base.mineRows} row(s) x ${r.base.mineCols} col(s), expected ${r.base.expRows} x ${r.base.expCols}.`);
       if (r.colsNote) L.push(r.colsNote);

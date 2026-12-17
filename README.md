@@ -60,8 +60,18 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
   - **Check my query** runs your SQL (from *Try it* or pasted in the chat) on real PostgreSQL against the
     reference solution on the sample data *and* on generated edge-case data (duplicates, ties, NULLs, empty
     tables), plus lint for classic traps (`= NULL`, `NOT IN` + NULL, WHERE on a LEFT JOIN's right table,
-    integer division, `LIMIT 1` with ties…). MySQL/T-SQL-isms like backticks, `IFNULL`, `LIMIT a,b`, `TOP n`
-    are translated. The AI only judges correctness from these results, so it can't hallucinate a verdict.
+    integer division, `LIMIT 1` with ties…). The AI only judges correctness from these results, so it can't
+    hallucinate a verdict.
+  - **Your dialect is respected.** MySQL and SQL Server queries are translated to run in the browser's
+    PostgreSQL. That covers `DATEADD`/`DATEDIFF(day, …)`/`DATEPART`/`DATETRUNC`, `DATE_FORMAT`/`FORMAT`,
+    `TIMESTAMPDIFF`, `TOP n` (also in subqueries, `WITH TIES`), `IIF`/`IF`, `GROUP_CONCAT … SEPARATOR`,
+    `STRING_AGG … WITHIN GROUP`, `SUM(cond)`/`AVG(cond)`, `<=>`, `CAST AS SIGNED`, `CROSS APPLY`, `LIKE '[a-z]%'`,
+    recursive CTEs without `RECURSIVE`, `DELETE a FROM … JOIN`, backticks/brackets and more. With MySQL picked,
+    `/` is MySQL's decimal division (and `x / 0` is NULL), so a correct MySQL query isn't called integer
+    division. When it would give different numbers in PostgreSQL/SQL Server you get a portability tip.
+    Checked against the site's own solutions: 128/131 MySQL and 125/128 SQL Server versions pass (the rest
+    are procedural code, which gets a clear "can't run this here" message, and one practice variant).
+    Picked PostgreSQL but wrote MySQL syntax? It still checks the logic and warns you it wouldn't run.
   - **Local AI**: a Qwen3 model runs in the browser with WebLLM (WebGPU; Chrome/Edge on a laptop or desktop).
     Pick Balanced 4B (2.3 GB, default), Best 8B (4.6 GB), Fast 1.7B (1.0 GB) or Tiny 0.6B (0.3 GB); a pop-up
     asks before downloading. **Voice** uses Whisper (base.en, 77 MB; tiny and small also offered) in a Web

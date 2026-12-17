@@ -1323,7 +1323,12 @@
     }
     if (deep && c.perf && c.perf.length) c.perf.forEach((x) => rows.push(`⚡ ${inlineMD(x.msg)}`));
     if (deep && (c.plan || (c.indexes && c.indexes.length))) rows.push(`<details class="cc-plan"${m.showPerf ? " open" : ""}><summary>Query plan & index ideas</summary>${c.indexes && c.indexes.length ? `<ul>${c.indexes.map((x) => `<li><code>${esc(x.sql)}</code> <span class="muted">${esc(x.why)}</span></li>`).join("")}</ul>` : ""}${c.plan ? `<pre class="cc-planpre" tabindex="0">${esc(c.plan)}</pre><div class="muted">From EXPLAIN on the tiny sample data: read it for the shape (joins, sorts, SubPlans), not the choices, which change on big tables.</div>` : ""}</details>`);
-    if (c.shim && c.shim.length) rows.push(`<span class="muted">Ran on PostgreSQL after translating: ${esc(c.shim.join(", "))}.</span>`);
+    if (c.divDiffers) rows.push(`<div class="cc-dialect">💡 <b>Portability:</b> your <code>/</code> relies on MySQL's decimal division. In PostgreSQL and SQL Server, integer / integer drops the fraction (7 / 2 = 3), and this query would give different numbers there. Multiply by <code>1.0</code> first to make it work everywhere: interviewers like hearing that.</div>`);
+    if (c.shim && c.shim.length) {
+      const dn = { mysql: "MySQL", sqlserver: "SQL Server" }[c.dialect];
+      rows.push(dn ? `<span class="muted">Your ${dn} ran on PostgreSQL (in your browser) after translating: ${esc(c.shim.join(", "))}.</span>`
+        : `<div class="cc-dialect">⚠ <b>This wouldn't run on PostgreSQL as written</b> (it's MySQL / SQL Server syntax: ${esc(c.shim.join(", "))}). I translated it to check the logic; in a PostgreSQL interview use the PostgreSQL form, or switch the dialect at the top of the page.</div>`);
+    }
     return `<div class="cm-who">Query check${m.n ? ` <span class="muted">· attempt ${m.n}</span>` : ""}${c.ms ? ` <span class="muted">· ${c.ms} ms</span>` : ""}</div><div class="cc-head">${head}</div>${rows.map((r) => `<div class="cc-row">${r}</div>`).join("")}<details class="cc-sql"><summary>Query checked</summary><pre class="sql" tabindex="0">${hl(m.sql || "")}</pre></details>`;
   }
   function renderLog() {
@@ -1453,7 +1458,7 @@
         const seed = SEEDS[cur.id];
         const el = addMsg({ r: "assistant", t: "Running your query on PostgreSQL with the sample data and edge cases…", local: true }, false);
         try {
-          check = await AI().check({ id: cur.id, sql, refs: refsPG(cur), seed, task: cur.task });
+          check = await AI().check({ id: cur.id, sql, refs: refsPG(cur), seed, task: cur.task, dialect: dialectOf(cur) });
         } catch (e) { check = { ran: false, error: "The checker couldn't start: " + e.message, lint: [], facts: "" }; }
         el.remove(); room.msgs.pop();
         const n = room.msgs.filter((x) => x.r === "check").length + 1;
@@ -1463,7 +1468,7 @@
         // search single-token edits of their query that pass every test
         if (check.ran && !check.ok && !check.error && !check.timeout && seed) {
           let fx = null;
-          try { fx = await AI().check({ op: "fix", id: cur.id, sql, refs: refsPG(cur), seed }, 15000); } catch (e) { fx = null; }
+          try { fx = await AI().check({ op: "fix", id: cur.id, sql, refs: refsPG(cur), seed, dialect: dialectOf(cur) }, 15000); } catch (e) { fx = null; }
           if (fx && fx.fix) {
             cmsg.fix = fx.fix;
             const fnote = fixNote(fx.fix, prevFix);
@@ -1517,7 +1522,7 @@
   const slimCheck = (c) => ({
     ran: c.ran, ok: c.ok, error: c.error, errorHelp: c.errorHelp, timeout: c.timeout, colsNote: c.colsNote,
     base: c.base ? { ok: c.base.ok, mineRows: c.base.mineRows, expRows: c.base.expRows, missing: c.base.missing, missingN: c.base.missingN, extra: c.base.extra, extraN: c.base.extraN, mine: c.base.mine, expect: c.base.expect } : null,
-    variants: c.variants, lint: c.lint, shim: c.shim, confidence: c.confidence, ms: c.ms, note: c.note,
+    variants: c.variants, lint: c.lint, shim: c.shim, dialect: c.dialect, divDiffers: c.divDiffers, confidence: c.confidence, ms: c.ms, note: c.note,
     example: c.example, journey: c.journey, extraTrace: c.extraTrace, valueDiff: c.valueDiff, trace: c.trace, plan: c.plan, perf: c.perf, indexes: c.indexes, tech: c.tech, ranSql: c.ranSql,
   });
 
