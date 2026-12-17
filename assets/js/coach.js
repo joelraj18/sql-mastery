@@ -699,8 +699,28 @@
     "cond-count": ["counting with CASE", "COUNT counts every non-NULL value, zeros included: use SUM(CASE … 1 ELSE 0 END)."],
     neighbour: ["LAG vs LEAD", "Say which row you compare with: the previous one (LAG) or the next one (LEAD)."],
     "agg-fn": ["MIN vs MAX", "Name the extreme you need before writing the aggregate."],
+    fanout: ["JOIN fan-out (double counting)", "Before you COUNT or SUM across a JOIN, ask \"can one row match several?\" If so, aggregate first, then join."],
     partition: ["PARTITION BY in windows", "Ask \"per what?\": if the ranking or total restarts for each group, the window needs PARTITION BY."],
   };
+  // problems that practise each weak spot (tags and patterns from data.js)
+  const WEAK_TAGS = { null: ["null", "left-join", "anti-join"], "eq-null": ["null"], "not-in-null": ["anti-join", "not-exists"], dup: ["distinct", "group-by"],
+    tie: ["dense-rank", "rank", "nth", "tie-break", "top-n"], empty: ["left-join", "null"], single: ["lag-lead", "self-join"], logic: ["filter", "group-by", "joins"],
+    "int-div": ["division", "rate", "rates"], "limit-ties": ["top-n", "nth", "dense-rank"], "left-where": ["left-join"], "agg-where": ["having"], "win-where": ["row-number", "top-n"],
+    "count-distinct": ["distinct", "cond-agg"], "between-ts": ["date", "dates"], union: ["union"], "join-type": ["left-join", "anti-join", "inner-join"],
+    boundary: ["date", "having", "filter"], sort: ["top-n", "nth", "latest-per-group"], negation: ["anti-join", "exists", "not-exists"], "logic-ops": ["filter", "cond-agg"],
+    "off-by-one": ["consecutive", "rolling", "frame", "islands", "date"], "cond-count": ["cond-agg", "rate"], neighbour: ["lag-lead"], "agg-fn": ["top-1", "latest-per-group"],
+    partition: ["row-number", "dense-rank", "window-count", "first-per-group"], fanout: ["double-join", "weighted-avg", "joins", "group-by"], cols: [] };
+  function drillFor(k, skip) {
+    const A = APP(), all = A.ALL || [], done = (A.state && A.state.done) || {}, want = WEAK_TAGS[k] || [];
+    if (!want.length) return null;
+    let best = null, bs = 0;
+    all.forEach((x, i) => {
+      if (done[x.id] || (skip || []).includes(x.id)) return;
+      const sc = (x.tags || []).concat(x.patterns || []).filter((t) => want.includes(t)).length * 10 - i / 1000;
+      if (sc > bs) { bs = sc; best = x; }
+    });
+    return best;
+  }
   // which weak spot a verified one-change fix points at
   const FIX_WEAK = { "eq-null": "eq-null", "ne-null": "eq-null", "inner-left": "join-type", "left-inner": "join-type", rownum: "tie", rank: "tie", dense: "tie",
     gt: "boundary", gte: "boundary", lt: "boundary", lte: "boundary", "union-all": "union", union: "union", "count-distinct": "count-distinct", "count-plain": "count-distinct",
@@ -729,6 +749,7 @@
         if (c.ran && !c.error && c.base && !c.base.ok && !c.colsNote) seen.add("logic");
         if (c.base && c.base.ok) (c.variants || []).forEach((v) => !v.ok && WEAK[v.kind] && seen.add(v.kind));
         if (m.fix && FIX_WEAK[m.fix.id]) seen.add(FIX_WEAK[m.fix.id]);
+        if (c.extraTrace && c.extraTrace.type === "fanout") seen.add("fanout");
       });
       seen.forEach((k) => { (P.weak[k] = P.weak[k] || []).push(r.id); });
       if (!st.firstOk || st.sol || st.hints >= 3 || st.attempts >= 4) P.revisit.push({ id: r.id, why: !st.firstOk ? "not solved yet" : st.sol ? "solved after viewing the solution" : st.hints >= 3 ? `${st.hints} hints` : `${st.attempts} attempts` });
@@ -826,6 +847,10 @@
     const d = j.drop;
     return `**Where did \`${j.needle}\` go?** It's in your input data, but ${d.kind === "later" ? `it's lost after the joins and filters (${d.title})` : `**${d.title}${d.sec && d.sec !== "Input" && d.sec !== "Main" ? ` (in ${d.sec})` : ""}** drops it`}. ${dropWhy(j)}`;
   }
+  function extraLine(x) {
+    if (x.type === "fanout") return `**Why the wrong numbers for \`${x.key}\`?** After **${x.fan.title}** it appears in **${x.fan.n} rows**, but no single table has more than ${x.fan.maxIn}. The JOIN matches one row with several (a *fan-out*), so COUNT/SUM count some rows twice. Tighten the ON condition, or aggregate each table first (CTE or subquery) and then join.`;
+    return `**Why is \`${x.key}\` in your answer?** It shouldn't be, but ${x.where ? `it passes your WHERE \`${x.where}\`` : "nothing in your query removes it (there's no WHERE)"}. Which condition from the task does it break?`;
+  }
   function nextAfterCheck(p, c) {
     const D = DATA[p.id] || {}, L = [];
     if (c.timeout || c.error) {
@@ -847,8 +872,9 @@
       if (c.journey && !c.colsNote) L.push(journeyLine(c.journey));
       if (lvl() === "beginner") L.push("**Compare the two tables** in the check above (your result vs expected). Then open **How your query ran** and find the step where the row count stops matching what you expect. **▶ Step through it** shows each step visually.");
       if (c.colsNote) L.push("**First** make the columns match exactly (names and order). That's the cheapest fix.");
-      if (!c.journey && c.base && c.base.missingN) L.push(`**Trace a missing row**, e.g. \`(${c.base.missing[0]})\`: which clause (JOIN, WHERE, HAVING) drops it?`);
-      if (c.base && c.base.extraN) L.push(`**For an extra/wrong row**, e.g. \`(${c.base.extra[0]})\`: which condition should have removed or changed it?`);
+      if (!c.journey && !(c.extraTrace && c.extraTrace.type === "fanout") && c.base && c.base.missingN) L.push(`**Trace a missing row**, e.g. \`(${c.base.missing[0]})\`: which clause (JOIN, WHERE, HAVING) drops it?`);
+      if (c.extraTrace) L.push(extraLine(c.extraTrace));
+      else if (c.base && c.base.extraN) L.push(`**For an extra/wrong row**, e.g. \`(${c.base.extra[0]})\`: which condition should have removed or changed it?`);
       const q = refConcepts(p)[0];
       if (q) L.push(`Then ask yourself: ${q.q}`);
     }
@@ -1126,6 +1152,10 @@
       const j = c.journey, steps = j.steps.filter((x) => x.kind !== "input" || x.has);
       rows.push(`<details class="cc-journey"${lv !== "expert" ? " open" : ""}><summary>Where did <code>${esc(j.needle)}</code> go?</summary><ol>${steps.map((x) => `<li class="${x.has ? "ok" : "bad"}">${x.has ? "✓" : "✗"} ${esc((x.sec && !/^(Input|Main)$/.test(x.sec) ? x.sec + " › " : "") + x.title)}${x.kind === "input" ? ": it's here" : x.has ? `: still there (${x.n} rows)` : ": dropped here"}</li>`).join("")}${j.drop.kind === "later" ? `<li class="bad">✗ ${esc(j.drop.title)}: lost here</li>` : ""}</ol><div class="muted">${inlineMD(dropWhy(j))}</div></details>`);
     }
+    if (c.extraTrace) {
+      const x = c.extraTrace, steps = x.steps.filter((st) => st.kind !== "input" || st.n);
+      rows.push(`<details class="cc-journey"${lv !== "expert" ? " open" : ""}><summary>${x.type === "fanout" ? `Why the numbers for <code>${esc(x.key)}</code> are off` : `Why <code>${esc(x.key)}</code> is in your answer`}</summary><ol>${steps.map((st) => `<li class="${x.type === "fanout" && x.fan.title === st.title && st.kind === "join" ? "bad" : ""}">${esc((st.sec && !/^(Input|Main)$/.test(st.sec) ? st.sec + " › " : "") + st.title)}: ${st.n} row${st.n === 1 ? "" : "s"}</li>`).join("")}</ol><div class="muted">${inlineMD(extraLine(x).replace(/^\*\*[^*]+\*\*\s*/, ""))}</div></details>`);
+    }
     if (c.trace && c.trace.length) {
       rows.push(`<details class="cc-trace"${lv === "beginner" && c.base && !c.ok ? " open" : ""}><summary>How your query ran, step by step</summary><ol>${c.trace.map((t) => `<li><b>${esc((t.sec && t.sec !== "Input" ? t.sec + " › " : "") + t.title)}</b>${t.note ? ": " + esc(t.note) : ""}${lv === "beginner" && t.explain ? `<div class="muted">${esc(t.explain)}</div>` : ""}</li>`).join("")}</ol>${window.SQLM_STEPS && SEEDS[m.pid || (cur && cur.id)] ? `<button type="button" class="btn small" data-steps="${i}">▶ Step through it visually</button>` : ""}</details>`);
     }
@@ -1318,7 +1348,7 @@
     ran: c.ran, ok: c.ok, error: c.error, errorHelp: c.errorHelp, timeout: c.timeout, colsNote: c.colsNote,
     base: c.base ? { ok: c.base.ok, mineRows: c.base.mineRows, expRows: c.base.expRows, missing: c.base.missing, missingN: c.base.missingN, extra: c.base.extra, extraN: c.base.extraN, mine: c.base.mine, expect: c.base.expect } : null,
     variants: c.variants, lint: c.lint, shim: c.shim, confidence: c.confidence, ms: c.ms, note: c.note,
-    example: c.example, journey: c.journey, trace: c.trace, plan: c.plan, perf: c.perf, indexes: c.indexes, tech: c.tech, ranSql: c.ranSql,
+    example: c.example, journey: c.journey, extraTrace: c.extraTrace, trace: c.trace, plan: c.plan, perf: c.perf, indexes: c.indexes, tech: c.tech, ranSql: c.ranSql,
   });
 
   async function reply(text, intent, check, ctx = {}) {
@@ -1665,7 +1695,7 @@
         ${P.bugs.t ? `<div><b>${P.bugs.r}/${P.bugs.t}</b><span>bugs spotted</span></div>` : ""}
         ${P.quiz.t ? `<div><b>${P.quiz.r}/${P.quiz.t}</b><span>quiz answers right</span></div>` : ""}
       </div>
-      ${P.top.length ? `<h4>What trips you up most</h4><ul class="cprof-weak">${P.top.slice(0, 6).map((w) => `<li><b>${inlineMD(WEAK[w.k][0])}</b> <span class="muted">in ${w.n} problem${w.n > 1 ? "s" : ""}</span><div>${inlineMD(WEAK[w.k][1])}</div><div class="cprof-links">${w.ids.slice(0, 6).map(link).join(" · ")}</div></li>`).join("")}</ul>` : `<p>${P.tried ? "No repeated weak spots yet: nice." : "Check a few queries with the coach and your weak spots will show up here."}</p>`}
+      ${P.top.length ? `<h4>What trips you up most</h4><ul class="cprof-weak">${P.top.slice(0, 6).map((w) => `<li><b>${inlineMD(WEAK[w.k][0])}</b> <span class="muted">in ${w.n} problem${w.n > 1 ? "s" : ""}</span><div>${inlineMD(WEAK[w.k][1])}</div><div class="cprof-links">${w.ids.slice(0, 6).map(link).join(" · ")}</div>${(() => { const d = drillFor(w.k, w.ids); return d ? `<div class="cprof-drill">Practise it: <button type="button" class="btn small" data-open="${esc(d.id)}">${esc(`${d.week}.${d.idx} ${d.title}`)}</button></div>` : ""; })()}</li>`).join("")}</ul>` : `<p>${P.tried ? "No repeated weak spots yet: nice." : "Check a few queries with the coach and your weak spots will show up here."}</p>`}
       ${P.due.length ? `<h4>Due for review</h4><p class="cdlg-sub">Solved before: re-solve these from memory today. Spacing reviews out (1, 3, 7, 14, 30 days) is what makes a pattern stick.</p><ul class="cdlg-rooms">${P.due.slice(0, 10).map((d) => `<li>${link(d.id)} <span class="muted">solved ${d.ago} day${d.ago === 1 ? "" : "s"} ago · review ${d.reps}</span></li>`).join("")}</ul>` : ""}
       ${P.rubric ? `<h4>Interview scores</h4><ul class="cprof-rub">${Object.entries(P.rubric.now).map(([k, v]) => { const t = P.rubric.trend; const f = t && t.from[k], to = t && t.to[k]; return `<li><span class="rk">${esc(k)}</span><span class="rbar" role="img" aria-label="${v} out of 5"><i style="width:${(v / 5) * 100}%"></i></span><b>${v}</b>${f != null && to != null && f !== to ? `<span class="muted">${f} → ${to}</span>` : ""}</li>`; }).join("")}</ul>${P.rubric.weakest ? `<p><b>Work on:</b> ${esc((RUBRIC.find((x) => x[0] === P.rubric.weakest.k) || [0, "Delivery: aim for 120–160 words a minute and swap filler words for a short pause."])[1])}</p>` : ""}<p class="cdlg-sub">Bars: your latest score on each problem (out of 5). Arrows: your first 3 scored sessions → your last 3. From ${P.rubric.n} session${P.rubric.n > 1 ? "s" : ""} of Score me / Score my explanation, estimated from what you said and checked.</p>` : ""}
       ${P.revisit.length ? `<h4>Worth another go</h4><ul class="cdlg-rooms">${P.revisit.slice(0, 10).map((r) => `<li>${link(r.id)} <span class="muted">${esc(r.why)}</span></li>`).join("")}</ul>` : ""}
@@ -1900,6 +1930,6 @@
   window.SQLM_COACH = {
     open, close, count: (id) => counts[id] || 0,
     // for tests
-    _: { guardSpoilers, similarity, extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, offlineHint, offlineExplain, offlineTerm, offlinePerf, offlineAlt, termsIn, isTermQ, quizQuestion, quizAnswer, bugJudge, voiceStats, deliveryNote, buildProfile, refreshProfile, historyLine, tickClock, fixNote, fixShow, clipPair, nextProblem, journeyLine, dueInfo, rubricSummary, scoreRows, pickChallenge, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, setLevel, level: () => lvl(), room: () => room },
+    _: { guardSpoilers, similarity, extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, offlineHint, offlineExplain, offlineTerm, offlinePerf, offlineAlt, termsIn, isTermQ, quizQuestion, quizAnswer, bugJudge, voiceStats, deliveryNote, buildProfile, refreshProfile, historyLine, tickClock, fixNote, fixShow, clipPair, nextProblem, journeyLine, extraLine, drillFor, dueInfo, rubricSummary, scoreRows, pickChallenge, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, setLevel, level: () => lvl(), room: () => room },
   };
 })();

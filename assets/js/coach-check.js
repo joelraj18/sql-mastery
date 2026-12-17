@@ -392,7 +392,7 @@ SET search_path TO public, compat;`;
   }
   // "Where did my row go?": follow one value of a missing row through the
   // query's FROM/JOIN and WHERE steps and name the first one that drops it
-  async function journey(sql, seed, missingKeys) {
+  async function journey(sql, seed, missingKeys, extraKeys) {
     const ST = root.SQLM_STEPS, N = LAB().norm;
     if (!ST || !seed || !missingKeys || !missingKeys.length) return null;
     let stages;
@@ -404,6 +404,8 @@ SET search_path TO public, compat;`;
     const vals = missingKeys[0].split(" | ").filter((v) => v !== "NULL" && inSeed.has(v));
     const needle = vals.find((v) => !/^-?\d+(\.\d+)?$/.test(v)) || vals[0];
     if (needle == null) return null;
+    // the same value in an extra row means a wrong value, not a missing row
+    if ((extraKeys || []).some((k) => k.split(" | ").includes(needle))) return null;
     const has = (r) => r.rows.some((row) => row.some((v) => v !== null && N(v) === needle));
     const steps = [];
     let present = false, drop = null;
@@ -426,6 +428,55 @@ SET search_path TO public, compat;`;
       drop = { kind: "later", title: later.join(" / ") || "the final SELECT", sec: "" };
     }
     return { needle, steps: steps.filter((x) => !x.skip), drop };
+  }
+  // Extra or wrong rows: follow the row's key (a result column that is also a
+  // column of the data) through the FROM/JOIN/WHERE steps. A JOIN that makes
+  // more rows for one key than any single table has is a fan-out (double
+  // counting); a key that shouldn't be in the answer at all was never filtered.
+  async function extraTrace(sql, seed, res, extraKeys, expect) {
+    const ST = root.SQLM_STEPS, N = LAB().norm;
+    if (!ST || !seed || !extraKeys || !extraKeys.length || !res) return null;
+    let stages;
+    try { stages = ST.plan(sql, seed); } catch (e) { return null; }
+    if (!stages || !stages.length) return null;
+    const seedCols = new Map();
+    seed.tables.forEach((t) => t.cols.forEach((c) => seedCols.set(c[0].toLowerCase(), c[1])));
+    const vals = extraKeys[0].split(" | ");
+    if (vals.length !== res.cols.length) return null;
+    // the key: a result column named like a data column, text first, with a value
+    // a result column may be an alias: "e.name AS Employee" tracks name
+    const base = (c) => {
+      const lc = c.replace(/^.*\./, "").toLowerCase();
+      if (seedCols.has(lc)) return lc;
+      const m = new RegExp(`(?:\\b\\w+\\.)?(\\w+)\\s+AS\\s+["\`]?${c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["\`]?(?![\\w])`, "i").exec(sql);
+      return m && seedCols.has(m[1].toLowerCase()) ? m[1].toLowerCase() : null;
+    };
+    const cand = res.cols.map((c, i) => ({ col: base(c), i, val: vals[i] })).filter((x) => x.col && x.val !== "NULL");
+    const key = cand.find((x) => !/^-?\d+(\.\d+)?$/.test(x.val)) || cand[0];
+    if (!key) return null;
+    const count = (r) => { const idx = r.cols.map((c, i) => (c.toLowerCase() === key.col ? i : -1)).filter((i) => i >= 0); return r.rows.filter((row) => idx.some((i) => row[i] !== null && N(row[i]) === key.val)).length; };
+    const inExpected = expect.rows.some((row) => row.some((v) => v !== null && N(v) === key.val));
+    const steps = [];
+    let maxIn = 0, lastWhere = null, fan = null;
+    for (const st of stages.slice(0, 16)) {
+      let q = null;
+      if (st.kind === "input") q = st.run;
+      else if (st.kind === "join" && st.from) q = `${st.P || ""}SELECT * FROM ${st.from}`;
+      else if (st.kind === "where" && st.from && st.where) q = `${st.P || ""}SELECT * FROM ${st.from} WHERE ${st.where}`;
+      if (!q) continue;
+      let r;
+      try { r = await LAB().withData(seed, (db) => LAB().q(db, q)); } catch (e) { return null; }
+      const n = count(r);
+      steps.push({ kind: st.kind, sec: st.sec || "", title: untag(st.title), n });
+      if (st.kind === "input") maxIn = Math.max(maxIn, n);
+      else if (st.kind === "join" && !fan && maxIn > 0 && n > maxIn) fan = { title: untag(st.title), sec: st.sec || "", n, maxIn, from: st.from };
+      if (st.kind === "where") lastWhere = st.where;
+    }
+    if (!maxIn) return null;
+    const keyText = `${key.col} = ${key.val}`;
+    if (fan) return { type: "fanout", key: keyText, steps: steps.filter((x) => x.kind !== "input" || x.n), fan };
+    if (!inExpected) return { type: "kept", key: keyText, steps: steps.filter((x) => x.kind !== "input" || x.n), where: lastWhere };
+    return null;
   }
   async function explainPlan(sql, seed, compat) {
     const one = LAB().splitStatements ? LAB().splitStatements(sql) : [sql];
@@ -625,7 +676,8 @@ SET search_path TO public, compat;`;
     out.base = { ok: S(mine.res, V.base), mineRows: mine.res.rows.length, mineCols: mine.res.cols.length, expRows: V.base.rows.length, expCols: V.base.cols.length, mine: trim(mine.res), expect: trim(V.base) };
     out.colsNote = colsNote(mine.res, V.base);
     if (!out.base.ok && mine.res.cols.length === V.base.cols.length) Object.assign(out.base, rowDiff(mine.res, V.base));
-    if (!out.base.ok && out.base.missingN) { try { out.journey = await journey(mine.sql, seed, out.base.missing); } catch (e) { out.journey = null; } }
+    if (!out.base.ok && out.base.extraN && !out.colsNote) { try { out.extraTrace = await extraTrace(mine.sql, seed, mine.res, out.base.extra, V.base); } catch (e) { out.extraTrace = null; } }
+    if (!out.base.ok && out.base.missingN && !(out.extraTrace && out.extraTrace.type === "fanout")) { try { out.journey = await journey(mine.sql, seed, out.base.missing, out.base.extra); } catch (e) { out.journey = null; } }
     out.variants = [];
     for (const v of V.list) {
       const r = await runMine(v.seed, mine.sql);
@@ -687,6 +739,7 @@ SET search_path TO public, compat;`;
       if (bad.length && r.confidence !== "high") L.push("(Only one reference solution exists, so an edge case may be ruled out by the problem's constraints.)");
       if (r.shim && r.shim.length) L.push(`Note: it was run on PostgreSQL after translating: ${r.shim.join(", ")}.`);
       if (r.journey) L.push(`Row tracker: the expected value '${r.journey.needle}' is in the input data, but ${r.journey.drop.kind === "later" ? `it survives the FROM/JOIN/WHERE steps and is lost later (${r.journey.drop.title})` : `the ${r.journey.drop.title} step${r.journey.drop.sec && r.journey.drop.sec !== "Input" ? ` in ${r.journey.drop.sec}` : ""} drops it (${r.journey.drop.cond})`}.`);
+      if (r.extraTrace) L.push(r.extraTrace.type === "fanout" ? `Row tracker (extra/wrong rows): for ${r.extraTrace.key}, ${r.extraTrace.fan.title} produces ${r.extraTrace.fan.n} rows though no single input table has more than ${r.extraTrace.fan.maxIn}: the JOIN fans out (one row matches several), so aggregates over it double count.` : `Row tracker (extra rows): ${r.extraTrace.key} should not be in the answer at all, but ${r.extraTrace.where ? `it passes WHERE ${r.extraTrace.where}` : "no WHERE condition removes it"}.`);
       if (r.trace && r.trace.length) L.push("How the learner's query ran on the sample data, step by step: " + r.trace.filter((t) => t.note).map((t) => `${t.sec && t.sec !== "Input" ? t.sec + " › " : ""}${t.title}: ${t.note}`).join(" → "));
       if (r.example && r.example.mine) L.push(`Example of the failing edge case (${r.example.label}): expected ${r.example.expect.rows.length} row(s) ${r.example.expect.rows.slice(0, 3).map((x) => "(" + x.join(", ") + ")").join(" ")}, the learner's query gave ${r.example.mine.rows.length} row(s) ${r.example.mine.rows.slice(0, 3).map((x) => "(" + x.join(", ") + ")").join(" ")}.`);
     } else if (r.note) L.push(r.note);
@@ -704,7 +757,7 @@ SET search_path TO public, compat;`;
     return L.join("\n");
   }
 
-  const api = { check, expected, journey, mutants, bugPuzzles, mutationKey, repairs, oneFix, REPAIRS, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _cache: cache };
+  const api = { check, expected, journey, extraTrace, mutants, bugPuzzles, mutationKey, repairs, oneFix, REPAIRS, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _cache: cache };
   root.SQLM_CHECK = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

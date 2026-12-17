@@ -83,7 +83,9 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     on your own query.
   - **Where did my row go?** When an expected row is missing, the check follows one of its values (e.g. a
     name) through your query's tables, JOINs and WHERE clauses and names the step that drops it, with why
-    (an inner JOIN with no match, a condition that's NULL rather than TRUE…).
+    (an inner JOIN with no match, a condition that's NULL rather than TRUE…). For **extra or wrong rows** it
+    follows the row's key instead: a JOIN that makes more rows for one key than any table has is flagged as a
+    fan-out (why COUNT/SUM come out too big), and a row that shouldn't be there names the WHERE it slips through.
   - After your first correct check: **Mark this one solved** and a suggestion for the next unsolved problem
     with the same pattern, opened in the coach with one click.
   - **One change fixes it:** after a failed check, the coach tries single-token edits of *your* query
@@ -107,7 +109,8 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     minutes (75 s at Expert), the interviewer nudges you to keep talking, as a real one would.
   - **My progress & weak spots** (⋯ menu): what trips you up across every room (NULLs, ties, duplicates,
     `= NULL`, integer division, column names…), first-try accuracy, hints, bug and quiz scores, and the
-    problems worth another go. The coach warns you when a new problem has a trap you've fallen into before,
+    problems worth another go. Each weak spot has a **Practise it** button that opens an unsolved problem
+    drilling that pattern. The coach warns you when a new problem has a trap you've fallen into before,
     and when a failed check repeats one of your patterns.
     - **Due for review:** solved problems come back 1, 3, 7, 14 and 30 days after each day you solved them.
       Opening one offers **Start from memory** (Interviewer mode with the clock running).

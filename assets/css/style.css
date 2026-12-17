@@ -502,6 +502,7 @@ body.coach-open .timer { right: 458px; }
 .cprof-weak { padding-left: 18px; display: grid; gap: 10px; }
 .cprof-weak li > div { font-size: 13px; margin-top: 2px; }
 .cprof-links { color: var(--muted); }
+.cprof-drill { margin-top: 4px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .cprof-rub { list-style: none; padding: 0; display: grid; gap: 6px; }
 .cprof-rub li { display: grid; grid-template-columns: 110px 1fr 32px auto; align-items: center; gap: 8px; font-size: 13px; }
 .rbar { height: 8px; border-radius: 4px; background: var(--border); overflow: hidden; }
