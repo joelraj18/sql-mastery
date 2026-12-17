@@ -131,9 +131,27 @@
     L.push(LEVEL_RULES[lvl()]);
     const hist = historyLine();
     if (hist) L.push(hist);
+    const sess = sessionLine(p, room);
+    if (sess) L.push(sess);
     if (room.challenge) L.push(`ACTIVE CHALLENGE: the learner is re-solving this WITHOUT ${room.challenge.name}. Hold them to it.`);
     L.push("RULES: Keep to the length above unless asked for more, use short bullets. Use only the table and column names listed. Claims about whether the learner's SQL is correct must come ONLY from a FACTS block (an automatic run of their query); if there are no FACTS, say you haven't run it and suggest pressing 'Check my query'. If FACTS say it is correct, say so plainly. Never invent results. Format SQL in ```sql blocks.");
     return L.join("\n\n");
+  }
+  // a compact state of this room, so the model keeps its bearings when older turns are trimmed
+  function sessionLine(p, room) {
+    const checks = room.msgs.filter((m) => m.r === "check" && m.check), L = [];
+    if (checks.length) {
+      const c = checks[checks.length - 1].check, st = stats(room);
+      const bad = (c.variants || []).filter((v) => !v.ok);
+      L.push(`${checks.length} query check${checks.length > 1 ? "s" : ""}${st.firstOk ? `, first correct on #${st.firstOk}` : ", not solved yet"}; the latest is ${c.error ? "an ERROR" : c.ok ? "CORRECT" : c.base && c.base.ok ? `right on the sample but wrong on edge cases (${bad.slice(0, 2).map((v) => v.label).join("; ")})` : "WRONG on the sample data"}`);
+    } else L.push("no query checked yet");
+    if (room.hint) L.push(`hints given: ${Math.min(room.hint, 4)} of 4`);
+    if (room.msgs.some((m) => m.intent === "solution")) L.push("they have seen the solution");
+    if (room.mode === "interviewer" && room.ivStart && !room.ivEnd) L.push(`interview running for ${Math.round((Date.now() - room.ivStart) / 60000)} min (target ${TARGET_MIN[p.diff] || 12})`);
+    if (room.bug) L.push("a spot-the-bug puzzle is open");
+    const v = room.msgs.filter((m) => m.r === "user" && m.voice).length;
+    if (v) L.push(`${v} spoken answer${v > 1 ? "s" : ""}`);
+    return `SESSION SO FAR: ${L.join("; ")}.`;
   }
   const INTENT_NOTE = {
     hint1: "The learner asked for a SMALL hint: name the kind of problem/pattern and ask one guiding question. No SQL.",
@@ -699,6 +717,8 @@
     "cond-count": ["counting with CASE", "COUNT counts every non-NULL value, zeros included: use SUM(CASE … 1 ELSE 0 END)."],
     neighbour: ["LAG vs LEAD", "Say which row you compare with: the previous one (LAG) or the next one (LEAD)."],
     "agg-fn": ["MIN vs MAX", "Name the extreme you need before writing the aggregate."],
+    rounding: ["rounding", "Round once, at the very end, to exactly the number of decimals asked for."],
+    scale: ["percent vs fraction", "Read the task's example output: 33.3 (percent) or 0.333 (fraction)?"],
     fanout: ["JOIN fan-out (double counting)", "Before you COUNT or SUM across a JOIN, ask \"can one row match several?\" If so, aggregate first, then join."],
     partition: ["PARTITION BY in windows", "Ask \"per what?\": if the ranking or total restarts for each group, the window needs PARTITION BY."],
   };
@@ -709,7 +729,7 @@
     "count-distinct": ["distinct", "cond-agg"], "between-ts": ["date", "dates"], union: ["union"], "join-type": ["left-join", "anti-join", "inner-join"],
     boundary: ["date", "having", "filter"], sort: ["top-n", "nth", "latest-per-group"], negation: ["anti-join", "exists", "not-exists"], "logic-ops": ["filter", "cond-agg"],
     "off-by-one": ["consecutive", "rolling", "frame", "islands", "date"], "cond-count": ["cond-agg", "rate"], neighbour: ["lag-lead"], "agg-fn": ["top-1", "latest-per-group"],
-    partition: ["row-number", "dense-rank", "window-count", "first-per-group"], fanout: ["double-join", "weighted-avg", "joins", "group-by"], cols: [] };
+    partition: ["row-number", "dense-rank", "window-count", "first-per-group"], rounding: ["rate", "rates", "weighted-avg"], scale: ["rate", "rates"], fanout: ["double-join", "weighted-avg", "joins", "group-by"], cols: [] };
   function drillFor(k, skip) {
     const A = APP(), all = A.ALL || [], done = (A.state && A.state.done) || {}, want = WEAK_TAGS[k] || [];
     if (!want.length) return null;
@@ -750,6 +770,8 @@
         if (c.base && c.base.ok) (c.variants || []).forEach((v) => !v.ok && WEAK[v.kind] && seen.add(v.kind));
         if (m.fix && FIX_WEAK[m.fix.id]) seen.add(FIX_WEAK[m.fix.id]);
         if (c.extraTrace && c.extraTrace.type === "fanout") seen.add("fanout");
+        const VDW = { intdiv: "int-div", times: "fanout", round: "rounding", "round-early": "rounding", pct: "scale", frac: "scale", "null-zero": "null" };
+        if (c.valueDiff && VDW[c.valueDiff.kind]) seen.add(VDW[c.valueDiff.kind]);
       });
       seen.forEach((k) => { (P.weak[k] = P.weak[k] || []).push(r.id); });
       if (!st.firstOk || st.sol || st.hints >= 3 || st.attempts >= 4) P.revisit.push({ id: r.id, why: !st.firstOk ? "not solved yet" : st.sol ? "solved after viewing the solution" : st.hints >= 3 ? `${st.hints} hints` : `${st.attempts} attempts` });
@@ -847,6 +869,20 @@
     const d = j.drop;
     return `**Where did \`${j.needle}\` go?** It's in your input data, but ${d.kind === "later" ? `it's lost after the joins and filters (${d.title})` : `**${d.title}${d.sec && d.sec !== "Input" && d.sec !== "Main" ? ` (in ${d.sec})` : ""}** drops it`}. ${dropWhy(j)}`;
   }
+  const VD_WHY = {
+    intdiv: () => "looks like **integer division**: dividing two integers drops the fraction (7 / 2 = 3). Multiply by `1.0` (or CAST to numeric) *before* dividing.",
+    pct: () => "yours is exactly **×100**: the task wants a fraction (0.33), not a percentage (33).",
+    frac: () => "the expected value is a **percentage**: multiply by 100 (use `100.0` so it isn't integer division).",
+    times: (v) => `every value is exactly **×${v.x}**: some rows are counted ${v.x} times. Look for a JOIN that matches one row with several, or a missing DISTINCT.`,
+    round: (v) => `only the **rounding** differs: round to ${v.d} decimal${v.d === 1 ? "" : "s"} with \`ROUND(…, ${v.d})\`.`,
+    "round-early": (v) => `you round to fewer decimals than expected (${v.d}), or round too early (before dividing). Round once, at the end, to ${v.d} decimals.`,
+    "null-zero": () => "you return **NULL where 0 is expected**: an aggregate over no rows is NULL. Wrap it in `COALESCE(…, 0)`.",
+  };
+  function valueLine(v) {
+    const ex = v.ex.map((e) => `${e.key ? `\`${e.key}\`: ` : ""}yours ${e.mine === null ? "NULL" : e.mine} vs ${e.exp === null ? "NULL" : e.exp}`).join("; ");
+    if (v.kind === "other") return `**The numbers in \`${v.col}\` differ** (${ex}). Recompute one of them by hand from the sample data: which rows should go into it?`;
+    return `**Check the numbers in \`${v.col}\`** (${ex}): ${VD_WHY[v.kind](v)}`;
+  }
   function extraLine(x) {
     if (x.type === "fanout") return `**Why the wrong numbers for \`${x.key}\`?** After **${x.fan.title}** it appears in **${x.fan.n} rows**, but no single table has more than ${x.fan.maxIn}. The JOIN matches one row with several (a *fan-out*), so COUNT/SUM count some rows twice. Tighten the ON condition, or aggregate each table first (CTE or subquery) and then join.`;
     return `**Why is \`${x.key}\` in your answer?** It shouldn't be, but ${x.where ? `it passes your WHERE \`${x.where}\`` : "nothing in your query removes it (there's no WHERE)"}. Which condition from the task does it break?`;
@@ -869,12 +905,14 @@
       const q = refConcepts(p).find((x) => /NULL|ties|duplicates|NO match/.test(x.q));
       if (q) L.push(q.q);
     } else {
+      if (c.valueDiff && c.valueDiff.kind !== "other") L.push(valueLine(c.valueDiff));
       if (c.journey && !c.colsNote) L.push(journeyLine(c.journey));
       if (lvl() === "beginner") L.push("**Compare the two tables** in the check above (your result vs expected). Then open **How your query ran** and find the step where the row count stops matching what you expect. **▶ Step through it** shows each step visually.");
       if (c.colsNote) L.push("**First** make the columns match exactly (names and order). That's the cheapest fix.");
-      if (!c.journey && !(c.extraTrace && c.extraTrace.type === "fanout") && c.base && c.base.missingN) L.push(`**Trace a missing row**, e.g. \`(${c.base.missing[0]})\`: which clause (JOIN, WHERE, HAVING) drops it?`);
-      if (c.extraTrace) L.push(extraLine(c.extraTrace));
-      else if (c.base && c.base.extraN) L.push(`**For an extra/wrong row**, e.g. \`(${c.base.extra[0]})\`: which condition should have removed or changed it?`);
+      const valueOnly = c.valueDiff && c.valueDiff.kind !== "other" && c.valueDiff.n * 2 >= c.valueDiff.total;
+      if (!valueOnly && !c.journey && !(c.extraTrace && c.extraTrace.type === "fanout") && c.base && c.base.missingN) L.push(`**Trace a missing row**, e.g. \`(${c.base.missing[0]})\`: which clause (JOIN, WHERE, HAVING) drops it?`);
+      if (c.extraTrace && !(valueOnly && c.extraTrace.type === "kept")) L.push(extraLine(c.extraTrace));
+      else if (!valueOnly && !c.extraTrace && c.base && c.base.extraN) L.push(`**For an extra/wrong row**, e.g. \`(${c.base.extra[0]})\`: which condition should have removed or changed it?`);
       const q = refConcepts(p)[0];
       if (q) L.push(`Then ask yourself: ${q.q}`);
     }
@@ -1152,6 +1190,7 @@
       const j = c.journey, steps = j.steps.filter((x) => x.kind !== "input" || x.has);
       rows.push(`<details class="cc-journey"${lv !== "expert" ? " open" : ""}><summary>Where did <code>${esc(j.needle)}</code> go?</summary><ol>${steps.map((x) => `<li class="${x.has ? "ok" : "bad"}">${x.has ? "✓" : "✗"} ${esc((x.sec && !/^(Input|Main)$/.test(x.sec) ? x.sec + " › " : "") + x.title)}${x.kind === "input" ? ": it's here" : x.has ? `: still there (${x.n} rows)` : ": dropped here"}</li>`).join("")}${j.drop.kind === "later" ? `<li class="bad">✗ ${esc(j.drop.title)}: lost here</li>` : ""}</ol><div class="muted">${inlineMD(dropWhy(j))}</div></details>`);
     }
+    if (c.valueDiff) rows.push(`<div class="cc-vdiff">${c.valueDiff.kind === "other" ? "≠" : "🔢"} ${inlineMD(valueLine(c.valueDiff))}</div>`);
     if (c.extraTrace) {
       const x = c.extraTrace, steps = x.steps.filter((st) => st.kind !== "input" || st.n);
       rows.push(`<details class="cc-journey"${lv !== "expert" ? " open" : ""}><summary>${x.type === "fanout" ? `Why the numbers for <code>${esc(x.key)}</code> are off` : `Why <code>${esc(x.key)}</code> is in your answer`}</summary><ol>${steps.map((st) => `<li class="${x.type === "fanout" && x.fan.title === st.title && st.kind === "join" ? "bad" : ""}">${esc((st.sec && !/^(Input|Main)$/.test(st.sec) ? st.sec + " › " : "") + st.title)}: ${st.n} row${st.n === 1 ? "" : "s"}</li>`).join("")}</ol><div class="muted">${inlineMD(extraLine(x).replace(/^\*\*[^*]+\*\*\s*/, ""))}</div></details>`);
@@ -1348,7 +1387,7 @@
     ran: c.ran, ok: c.ok, error: c.error, errorHelp: c.errorHelp, timeout: c.timeout, colsNote: c.colsNote,
     base: c.base ? { ok: c.base.ok, mineRows: c.base.mineRows, expRows: c.base.expRows, missing: c.base.missing, missingN: c.base.missingN, extra: c.base.extra, extraN: c.base.extraN, mine: c.base.mine, expect: c.base.expect } : null,
     variants: c.variants, lint: c.lint, shim: c.shim, confidence: c.confidence, ms: c.ms, note: c.note,
-    example: c.example, journey: c.journey, extraTrace: c.extraTrace, trace: c.trace, plan: c.plan, perf: c.perf, indexes: c.indexes, tech: c.tech, ranSql: c.ranSql,
+    example: c.example, journey: c.journey, extraTrace: c.extraTrace, valueDiff: c.valueDiff, trace: c.trace, plan: c.plan, perf: c.perf, indexes: c.indexes, tech: c.tech, ranSql: c.ranSql,
   });
 
   async function reply(text, intent, check, ctx = {}) {
@@ -1930,6 +1969,6 @@
   window.SQLM_COACH = {
     open, close, count: (id) => counts[id] || 0,
     // for tests
-    _: { guardSpoilers, similarity, extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, offlineHint, offlineExplain, offlineTerm, offlinePerf, offlineAlt, termsIn, isTermQ, quizQuestion, quizAnswer, bugJudge, voiceStats, deliveryNote, buildProfile, refreshProfile, historyLine, tickClock, fixNote, fixShow, clipPair, nextProblem, journeyLine, extraLine, drillFor, dueInfo, rubricSummary, scoreRows, pickChallenge, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, setLevel, level: () => lvl(), room: () => room },
+    _: { guardSpoilers, similarity, extractSQL, mdToHTML, buildMessages, offlineReply, offlineApproach, offlineHint, offlineExplain, offlineTerm, offlinePerf, offlineAlt, termsIn, isTermQ, quizQuestion, quizAnswer, bugJudge, voiceStats, deliveryNote, buildProfile, refreshProfile, historyLine, tickClock, fixNote, fixShow, clipPair, nextProblem, journeyLine, extraLine, drillFor, valueLine, sessionLine, dueInfo, rubricSummary, scoreRows, pickChallenge, refConcepts, loadRoom, saveRoom, deleteRoom, systemPrompt, setLevel, level: () => lvl(), room: () => room },
   };
 })();

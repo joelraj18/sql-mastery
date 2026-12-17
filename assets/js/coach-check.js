@@ -478,6 +478,49 @@ SET search_path TO public, compat;`;
     if (!inExpected) return { type: "kept", key: keyText, steps: steps.filter((x) => x.kind !== "input" || x.n), where: lastWhere };
     return null;
   }
+  // Same rows, different numbers: pair rows by their text columns (or by sort
+  // order) and name the most common kind of numeric difference
+  function valueDiff(mine, exp) {
+    if (!mine || !exp || mine.cols.length !== exp.cols.length || !exp.rows.length || !mine.rows.length) return null;
+    const N = LAB().norm, isNum = (v) => v !== null && /^-?\d+(\.\d+)?(e-?\d+)?$/i.test(String(v).trim());
+    const nc = exp.cols.length, all = [...Array(nc).keys()];
+    const keyIdx = all.filter((i) => exp.rows.some((r) => r[i] !== null && !isNum(r[i])));
+    const pairs = [];
+    if (keyIdx.length) {
+      const m = new Map();
+      mine.rows.forEach((r) => { const k = keyIdx.map((i) => N(r[i])).join(" | "); if (!m.has(k)) m.set(k, r); });
+      exp.rows.forEach((e) => { const r = m.get(keyIdx.map((i) => N(e[i])).join(" | ")); if (r) pairs.push([keyIdx.map((i) => e[i]).join(" | "), r, e]); });
+    } else if (mine.rows.length === exp.rows.length) {
+      const srt = (rows) => rows.slice().sort((a, b) => String(N(a[0])).localeCompare(String(N(b[0])), undefined, { numeric: true }));
+      const a = srt(mine.rows), b = srt(exp.rows);
+      if (nc > 1 && a.some((r, i) => N(r[0]) !== N(b[i][0]))) return null; // first column is the key and doesn't line up
+      a.forEach((r, i) => pairs.push([nc > 1 ? String(b[i][0]) : "", r, b[i]]));
+    }
+    if (!pairs.length) return null;
+    const dec = (v) => { const m = /\.(\d+)$/.exec(String(v).trim()); return m ? m[1].replace(/0+$/, "").length : 0; };
+    const near = (x, y) => Math.abs(x - y) <= 0.011 * Math.max(1, Math.abs(y));
+    function kind(mv, ev) {
+      if (mv === null && ev !== null && N(ev) === "0") return { k: "null-zero" };
+      if (!isNum(mv) || !isNum(ev)) return { k: "other" };
+      const a = +mv, b = +ev;
+      if (b !== 0 && near(a, b * 100)) return { k: "pct" };
+      if (a !== 0 && near(b, a * 100)) return { k: "frac" };
+      if (Number.isInteger(a) && !Number.isInteger(b) && a === Math.trunc(b)) return { k: "intdiv" };
+      if (b !== 0 && a / b >= 1.9 && Math.abs(a / b - Math.round(a / b)) < 0.02) return { k: "times", x: Math.round(a / b) };
+      const de = dec(ev), dm = dec(mv);
+      if (dm > de && Math.abs(Math.round(a * 10 ** de) / 10 ** de - b) < 1e-9) return { k: "round", d: de };
+      if (dm < de && Math.abs(Math.round(b * 10 ** dm) / 10 ** dm - a) < 1e-9) return { k: "round-early", d: de };
+      return { k: "other" };
+    }
+    const hits = [];
+    pairs.forEach(([key, r, e]) => all.forEach((i) => { if (keyIdx.includes(i) || N(r[i]) === N(e[i])) return; hits.push({ key, col: exp.cols[i], mine: r[i], exp: e[i], ...kind(r[i], e[i]) }); }));
+    if (!hits.length) return null;
+    const by = {};
+    hits.forEach((h) => { const id = h.k + (h.x || ""); (by[id] = by[id] || []).push(h); });
+    const best = Object.values(by).sort((a, b) => (b.length - a.length) || ((a[0].k === "other") - (b[0].k === "other")))[0];
+    const h0 = best[0];
+    return { kind: h0.k, x: h0.x, d: h0.d, col: h0.col, n: best.length, total: hits.length, ex: best.slice(0, 3).map((h) => ({ key: h.key, mine: h.mine, exp: h.exp })) };
+  }
   async function explainPlan(sql, seed, compat) {
     const one = LAB().splitStatements ? LAB().splitStatements(sql) : [sql];
     if (!seed || seed.check || one.length !== 1 || !/^\s*(SELECT|WITH)\b/i.test(one[0])) return "";
@@ -676,6 +719,7 @@ SET search_path TO public, compat;`;
     out.base = { ok: S(mine.res, V.base), mineRows: mine.res.rows.length, mineCols: mine.res.cols.length, expRows: V.base.rows.length, expCols: V.base.cols.length, mine: trim(mine.res), expect: trim(V.base) };
     out.colsNote = colsNote(mine.res, V.base);
     if (!out.base.ok && mine.res.cols.length === V.base.cols.length) Object.assign(out.base, rowDiff(mine.res, V.base));
+    if (!out.base.ok && !out.colsNote) out.valueDiff = valueDiff(mine.res, V.base);
     if (!out.base.ok && out.base.extraN && !out.colsNote) { try { out.extraTrace = await extraTrace(mine.sql, seed, mine.res, out.base.extra, V.base); } catch (e) { out.extraTrace = null; } }
     if (!out.base.ok && out.base.missingN && !(out.extraTrace && out.extraTrace.type === "fanout")) { try { out.journey = await journey(mine.sql, seed, out.base.missing, out.base.extra); } catch (e) { out.journey = null; } }
     out.variants = [];
@@ -739,6 +783,7 @@ SET search_path TO public, compat;`;
       if (bad.length && r.confidence !== "high") L.push("(Only one reference solution exists, so an edge case may be ruled out by the problem's constraints.)");
       if (r.shim && r.shim.length) L.push(`Note: it was run on PostgreSQL after translating: ${r.shim.join(", ")}.`);
       if (r.journey) L.push(`Row tracker: the expected value '${r.journey.needle}' is in the input data, but ${r.journey.drop.kind === "later" ? `it survives the FROM/JOIN/WHERE steps and is lost later (${r.journey.drop.title})` : `the ${r.journey.drop.title} step${r.journey.drop.sec && r.journey.drop.sec !== "Input" ? ` in ${r.journey.drop.sec}` : ""} drops it (${r.journey.drop.cond})`}.`);
+      if (r.valueDiff && r.valueDiff.kind !== "other") L.push(`Value check: in column ${r.valueDiff.col} the learner's numbers differ from the expected ones in a pattern: ${r.valueDiff.kind}${r.valueDiff.x ? " x" + r.valueDiff.x : ""} (e.g. ${r.valueDiff.ex.map((e) => `${e.key ? e.key + ": " : ""}${e.mine} vs expected ${e.exp}`).join("; ")}).`);
       if (r.extraTrace) L.push(r.extraTrace.type === "fanout" ? `Row tracker (extra/wrong rows): for ${r.extraTrace.key}, ${r.extraTrace.fan.title} produces ${r.extraTrace.fan.n} rows though no single input table has more than ${r.extraTrace.fan.maxIn}: the JOIN fans out (one row matches several), so aggregates over it double count.` : `Row tracker (extra rows): ${r.extraTrace.key} should not be in the answer at all, but ${r.extraTrace.where ? `it passes WHERE ${r.extraTrace.where}` : "no WHERE condition removes it"}.`);
       if (r.trace && r.trace.length) L.push("How the learner's query ran on the sample data, step by step: " + r.trace.filter((t) => t.note).map((t) => `${t.sec && t.sec !== "Input" ? t.sec + " › " : ""}${t.title}: ${t.note}`).join(" → "));
       if (r.example && r.example.mine) L.push(`Example of the failing edge case (${r.example.label}): expected ${r.example.expect.rows.length} row(s) ${r.example.expect.rows.slice(0, 3).map((x) => "(" + x.join(", ") + ")").join(" ")}, the learner's query gave ${r.example.mine.rows.length} row(s) ${r.example.mine.rows.slice(0, 3).map((x) => "(" + x.join(", ") + ")").join(" ")}.`);
@@ -757,7 +802,7 @@ SET search_path TO public, compat;`;
     return L.join("\n");
   }
 
-  const api = { check, expected, journey, extraTrace, mutants, bugPuzzles, mutationKey, repairs, oneFix, REPAIRS, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _cache: cache };
+  const api = { check, expected, journey, extraTrace, valueDiff, mutants, bugPuzzles, mutationKey, repairs, oneFix, REPAIRS, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _cache: cache };
   root.SQLM_CHECK = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

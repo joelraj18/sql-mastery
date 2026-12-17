@@ -86,6 +86,12 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     (an inner JOIN with no match, a condition that's NULL rather than TRUE…). For **extra or wrong rows** it
     follows the row's key instead: a JOIN that makes more rows for one key than any table has is flagged as a
     fan-out (why COUNT/SUM come out too big), and a row that shouldn't be there names the WHERE it slips through.
+  - **Why are my numbers wrong?** When your rows line up with the expected ones but a value differs, the
+    check compares the pairs and names the likely cause: integer division (`6` vs `6.96`), a percentage
+    vs a fraction (×100), double counting (every value exactly ×2), rounding, or NULL where 0 was expected.
+  - With the AI model on, every prompt carries a one-line **session summary** (checks so far, what the last
+    one failed on, hints used, solution seen, interview time), so the coach keeps its bearings after older
+    turns are trimmed from its short context.
   - After your first correct check: **Mark this one solved** and a suggestion for the next unsolved problem
     with the same pattern, opened in the coach with one click.
   - **One change fixes it:** after a failed check, the coach tries single-token edits of *your* query
