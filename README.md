@@ -94,7 +94,9 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     order the database runs it (FROM → JOIN → WHERE → GROUP BY → SELECT → ORDER BY → LIMIT), with what each
     JOIN keeps or drops, what one output row means, and warnings for the classic traps (`<>` dropping NULL
     rows, a WHERE that turns a LEFT JOIN into an inner one, LIMIT without ORDER BY). In Talk track it's in
-    the first person, ready to say out loud. Instant and exact: no model involved.
+    the first person, ready to say out loud. Instant and exact: no model involved. After a check it adds
+    the real row counts at each step; typing "explain my query" works too; UPDATE/DELETE, procedures and
+    triggers are read as well (which rows change, what each SET does, the self-join DELETE trap).
   - With the AI model on, every prompt carries a one-line **session summary** (checks so far, what the last
     one failed on, hints used, solution seen, interview time), so the coach keeps its bearings after older
     turns are trimmed from its short context.

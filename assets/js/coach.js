@@ -871,15 +871,46 @@
   }
   // "Read my query": the learner's own SQL in plain English, in the order the database runs it.
   // Pure parsing (steps.js plan), no model, so it's exact and instant; in Talk mode it's first person.
-  function narrate(sql, p, me) {
+  function narrate(sql, p, me, trace) {
     const ST = window.SQLM_STEPS, seed = SEEDS[p.id];
-    if (!ST || !seed || seed.check) return "";
+    if (!ST) return "";
     let stages;
-    try { stages = ST.plan(sql, seed); } catch (e) { return ""; }
+    try { stages = ST.plan(sql, seed || null); } catch (e) { return ""; }
     if (!stages || !stages.length) return "";
     const flat = (x) => String(x || "").replace(/`/g, "").replace(/\s+/g, " ").trim();
     const c = (x, n = 80) => { const f = flat(x); return "`" + (f.length > n ? f.slice(0, n - 1) + "…" : f) + "`"; };
     const say = (t) => (me ? "I " + t.charAt(0).toLowerCase() + t.slice(1) : t);
+    // row counts from the last check of this same query (trace[i] is stages[i])
+    const cnt = (st) => { const i = stages.indexOf(st), t = trace && trace[i]; return t && t.kind === st.kind && t.note && !/^error/i.test(t.note) ? ` *(${flat(t.note)})*` : ""; };
+    if (!seed || seed.check || stages.some((st) => st.kind === "dmlpick" || st.kind === "ddl")) {
+      const L = [];
+      let dml = false;
+      stages.forEach((st) => {
+        if (st.kind === "ddl") (st.names || []).forEach((n) => L.push(say(`Create the ${n.kind} ${c(n.name, 40)}.`)));
+        else if (st.kind === "dmlpick" && st.op === "DELETE") {
+          dml = true;
+          L.push(say(`Go through each row of ${c(st.table, 30)}${st.alias && st.alias !== st.table ? ` (as \`${st.alias}\`)` : ""}${st.using ? `, paired with ${c(st.using, 40)}` : ""}.`));
+          L.push(st.where ? say(`Delete the rows where ${c(st.where)}.`) + cnt(st) : "**No WHERE: every row is deleted.**");
+          if (st.using && /\b(\w+)\.\w+\s*=\s*(\w+)\.\w+/.test(st.where || "")) L.push("With a self-join, a row is deleted if **any** partner row makes the WHERE true. Make sure the condition keeps exactly one row per group (e.g. `a.id > b.id` keeps the smallest id).");
+        } else if (st.kind === "dmlpick" && st.op === "UPDATE") {
+          dml = true;
+          L.push(say(`Go through each row of ${c(st.table, 30)}${st.where ? ` where ${c(st.where)}` : " (no WHERE, so every row)"}${st.fromX ? `, looking up ${c(st.fromX, 40)}` : ""}.`) + cnt(st));
+          (st.sets || []).slice(0, 4).forEach((x) => L.push(say(`Set ${c(x.col, 30)} to ${c(x.expr, 60)}${x.kase ? ": the first WHEN that's true wins, and with no match it's the ELSE (or NULL!)" : ""}.`)));
+          if ((st.sets || []).length > 1) L.push("Every SET reads the row's **old** values, so the order of the assignments doesn't matter (that's how a swap works in one UPDATE).");
+        } else if (st.kind === "exec") {
+          const t = flat(st.stmt);
+          const md = /^DELETE\s+(\w+)\s+FROM\s+(.+?)(?:\s+WHERE\s+(.+))?;?$/i.exec(t); // MySQL: DELETE a FROM t a JOIN t b ON …
+          if (md) {
+            dml = true;
+            L.push(say(`Build ${c(md[2], 70)}${md[3] ? ` and keep the pairs where ${c(md[3], 50)}` : ""}.`));
+            L.push(say(`Delete every \`${md[1]}\` row that appears in at least one of those pairs.`) + cnt(st));
+            if (/\bJOIN\b/i.test(md[2])) L.push("With a self-join, a row is deleted if **any** partner row matches. Make sure the condition keeps exactly one row per group (e.g. `a.id > b.id` keeps the smallest id).");
+          } else if (st.check || /^CALL\b/i.test(t)) L.push(say(`Then call it: ${c(t, 70)}.`) + cnt(st));
+        } else if (st.kind === "fail") L.push(say(`Show that bad input is rejected: ${c(st.stmt, 60)} must fail.`));
+      });
+      if (!L.length) return "";
+      return [me ? "**Say it like this:**" : "**Your statement in plain English:**", L.map((x, i) => `${i + 1}. ${x}`).join("\n"), me ? "Then say how you'd check it: run a SELECT before and after." : dml ? "Tip: run the same WHERE as a SELECT first, to see exactly which rows will change." : "Tip: test the happy path and one input that must be rejected."].join("\n\n");
+    }
     const secs = [], by = {};
     stages.filter((st) => st.kind !== "input").forEach((st) => { const k = st.sec || ""; if (!by[k]) { by[k] = []; secs.push(k); } by[k].push(st); });
     const head = (k) => /^WITH /.test(k) ? `**First, build ${c(k.slice(5))}** (a named step you can use later):` : /^Subquery|· Subquery/.test(k) ? `**${k} runs first:**` : /Part \d/.test(k) ? `**${k}:**` : secs.length > 1 ? "**Then the main query:**" : "";
@@ -890,6 +921,7 @@
       let started = false;
       const lefts = [];
       list.forEach((st) => {
+        const n0 = L.length;
         let from = st.from;
         if (!from && st.kind === "final" && st.final) { // a final-only scope: read its FROM from the text, ignoring nested subqueries
           let t = flat(st.final).replace(/^WITH\b.*?\)\s*(?=SELECT\b)/i, "");
@@ -943,6 +975,8 @@
           } else if (st.role === "sub") L.push(`Its result is used in ${c(st.usedIn, 60)}.`);
           else if (st.role === "cte" || st.role === "derived") L.push(`That gives the rows of \`${st.name}\`.`);
         }
+        const k = cnt(st);
+        if (k && L.length > n0) { const j = st.kind === "join" || st.kind === "final" ? L.length - 1 : n0; L[j] = L[j].replace(/\.?$/, "") + k + "."; }
       });
       if (!L.length) return;
       const h = head(k);
@@ -1364,6 +1398,7 @@
     }
     if (intent === "bug") return bugStart();
     let sql = opts.sql || (text ? extractSQL(text) : "");
+    if (!intent && room.mode !== "interviewer" && /\b(read|explain|narrate|walk\s+(me\s+)?through|translate)\b[^.?!]{0,30}\b(my|this|the)\s+(query|sql|code|statement)\b|\bwhat\s+does\s+(my|this)\s+(query|sql|code)\s+do\b/i.test(text)) intent = "read";
     if ((intent === "check" || intent === "perf" || intent === "read") && !sql) {
       sql = (LS.get("sqlm.try." + cur.id, "") || "").trim();
       if (!sql && intent === "perf") { const lc = lastCheckMsg(); if (lc) sql = lc.sql; }
@@ -1371,7 +1406,8 @@
     }
     if (intent === "read") {
       addMsg({ r: "user", t: text || CHIP_TEXT.read, intent });
-      const t = narrate(sql, cur, room.mode === "talk");
+      const lc = lastCheckMsg(), same = lc && lc.sql && lc.sql.trim().replace(/;\s*$/, "") === sql.trim().replace(/;\s*$/, "") && lc.check;
+      const t = narrate(sql, cur, room.mode === "talk", same ? same.trace : null);
       addMsg({ r: "assistant", t: t || "I can only read SELECT queries step by step (not DDL/DML scripts). Press **Check my query** to run it instead.", local: true });
       return;
     }
