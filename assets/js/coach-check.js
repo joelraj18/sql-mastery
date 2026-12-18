@@ -1302,11 +1302,12 @@ SET search_path TO public, compat;`;
     const S = LAB().sameResult;
     out.base = { ok: S(mine.res, V.base), mineRows: mine.res.rows.length, mineCols: mine.res.cols.length, expRows: V.base.rows.length, expCols: V.base.cols.length, mine: trim(mine.res), expect: trim(V.base) };
     out.colsNote = colsNote(mine.res, V.base);
-    if (out.base.ok && mine.res.rows.length > 1) {
-      // rows right, order different: a note, not a fail (judges only check order when the task asks for one)
-      const keys = orderKeys(refs[0], V.base.cols);
-      if (keys && inOrder(V.base, keys) && !inOrder(mine.res, keys)) out.orderNote = `The rows match, but not in the model answer's order (ORDER BY ${keys.map((k) => k.name + (k.desc ? " DESC" : "")).join(", ")}). If the task says "ordered by …", add that ORDER BY: without it the order isn't guaranteed.`;
-    }
+    // rows right, order different: a note, not a fail (judges only check order when the task asks for one).
+    // Checked on the sample and on every edge case where the rows match (a one-row sample shows no order).
+    const okeys = out.base.ok ? orderKeys(refs[0], V.base.cols) : null;
+    const misorder = (res, exp) => okeys && res.rows.length > 1 && inOrder(exp, okeys) && !inOrder(res, okeys);
+    const setOrderNote = (where) => { if (!out.orderNote) out.orderNote = `The rows match${where}, but not in the model answer's order (ORDER BY ${okeys.map((k) => k.name + (k.desc ? " DESC" : "")).join(", ")}). If the task says "ordered by …", add that ORDER BY: without it the order isn't guaranteed.`; };
+    if (misorder(mine.res, V.base)) setOrderNote("");
     if (!out.base.ok && mine.res.cols.length === V.base.cols.length) Object.assign(out.base, rowDiff(mine.res, V.base));
     if (!out.base.ok && !out.colsNote) out.valueDiff = valueDiff(mine.res, V.base);
     if (!out.base.ok && out.base.extraN && !out.colsNote) { try { out.extraTrace = await extraTrace(mine.sql, seed, mine.res, out.base.extra, V.base, mine.compat); } catch (e) { out.extraTrace = null; } }
@@ -1315,6 +1316,7 @@ SET search_path TO public, compat;`;
     for (const v of V.list) {
       const r = await runMine(v.seed, mine.sql, null, mine.compat);
       const ok = !r.err && matchV(S, r.res, v);
+      if (ok && misorder(r.res, S(r.res, v.expect) ? v.expect : v.alt)) setOrderNote(` (seen on the edge case "${v.label}")`);
       out.variants.push({ kind: v.kind, label: v.label, ok, err: r.err || null, mineRows: r.res ? r.res.rows.length : null, expRows: v.expect.rows.length });
       if (!ok && !out.example) {
         const t = v.seed.tables[v.table];
@@ -1346,29 +1348,41 @@ SET search_path TO public, compat;`;
   const trim = (r) => ({ cols: r.cols, rows: r.rows.slice(0, 8), more: Math.max(0, r.rows.length - 8) });
   // the reference's final ORDER BY, when every key is an output column (name or position): [{i, desc, name}]
   function orderKeys(sql, cols) {
-    const m = maskQ(sql), re = /\bORDER\s+BY\b/gi;
+    const m = maskQ(sql), re = /\bORDER\s+BY\b/gi, depth = (i) => { let d = 0; for (let j = 0; j < i; j++) { if (m[j] === "(") d++; else if (m[j] === ")") d--; } return d; };
     let x, at = -1;
-    while ((x = re.exec(m))) { let d = 0; for (let i = 0; i < x.index; i++) { if (m[i] === "(") d++; else if (m[i] === ")") d--; } if (d === 0) at = x.index + x[0].length; }
+    while ((x = re.exec(m))) if (depth(x.index) === 0) at = x.index + x[0].length;
     if (at < 0) return null;
     const names = cols.map((c) => String(c).toLowerCase()), out = [];
+    // the final SELECT list, to match ORDER BY expressions (COUNT(*), e.salary) with the column computing them
+    const sre = /\bSELECT\b/gi, nz = (e) => e.toLowerCase().replace(/\s+/g, "");
+    let sel = -1;
+    while ((x = sre.exec(m)) && x.index < at) if (depth(x.index) === 0) sel = x.index;
+    let exprs = [];
+    if (sel >= 0) {
+      const st = sel + /^SELECT\s+(?:DISTINCT\s+)?/i.exec(m.slice(sel))[0].length;
+      exprs = topSplit(sql.slice(st, clauseEnd(m, st, /^FROM\b/i)), ",").map((it) => nz(it.replace(/\s+(?:AS\s+)?("[^"]+"|\w+)$/i, (t, a) => (/^[\w.]+$/.test(it.trim()) ? t : ""))));
+      if (exprs.length !== cols.length) exprs = [];
+    }
     for (const it of topSplit(sql.slice(at, clauseEnd(m, at)), ",")) {
       const k = /^(.*?)(?:\s+(ASC|DESC))?(?:\s+NULLS\s+(FIRST|LAST))?$/is.exec(it.trim());
-      if (!k || k[3]) return null;
+      if (!k) return null;
       const e = k[1].trim().replace(/^"(.*)"$/, "$1").replace(/^\w+\.(?=\w+$)/, "");
-      const i = /^\d+$/.test(e) ? +e - 1 : names.indexOf(e.toLowerCase());
+      let i = /^\d+$/.test(e) ? +e - 1 : names.indexOf(e.toLowerCase());
+      if (i < 0) i = exprs.indexOf(nz(k[1].trim()));
       if (i < 0 || i >= cols.length) return null;
-      out.push({ i, desc: /DESC/i.test(k[2] || ""), name: cols[i] });
+      const desc = /DESC/i.test(k[2] || "");
+      out.push({ i, desc, nf: k[3] ? /FIRST/i.test(k[3]) : desc, name: cols[i] });
     }
     return out.length ? out : null;
   }
   function inOrder(res, keys) {
     const val = (v) => (v instanceof Date ? v.getTime() : typeof v === "number" ? v : typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v) ? +v : v === null ? null : String(v));
     const cmp = (a, b) => {
-      for (const { i, desc } of keys) {
+      for (const { i, desc, nf } of keys) {
         const x = val(a[i]), y = val(b[i]);
         if (x === y) continue;
-        if (x === null) return desc ? -1 : 1; // PostgreSQL: NULLs last ascending, first descending
-        if (y === null) return desc ? 1 : -1;
+        if (x === null) return nf ? -1 : 1; // PostgreSQL default: NULLs last ascending, first descending
+        if (y === null) return nf ? 1 : -1;
         const c = typeof x === typeof y ? (x < y ? -1 : 1) : String(x) < String(y) ? -1 : 1;
         return desc ? -c : c;
       }
