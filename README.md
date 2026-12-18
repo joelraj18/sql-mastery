@@ -71,7 +71,8 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     (PostgreSQL puts them first in `DESC`, MySQL last), and for a NULL in a `GROUP BY`/`PARTITION BY` key
     both keeping a NULL group and leaving that row out count as right. Plus lint for classic traps (`= NULL`, `NOT IN` + NULL, WHERE on a LEFT JOIN's right table,
     integer division, `LIMIT 1` with ties…). The AI only judges correctness from these results, so it can't
-    hallucinate a verdict.
+    hallucinate a verdict. Row order is not judged (like LeetCode, unless the task asks), but when your rows are
+    right and come back in a different order from the model answer's `ORDER BY`, the check says so.
   - **Your dialect is respected.** MySQL and SQL Server queries are translated to run in the browser's
     PostgreSQL. That covers `DATEADD`/`DATEDIFF(day, …)`/`DATEPART`/`DATETRUNC`, `DATE_FORMAT`/`FORMAT`,
     `TIMESTAMPDIFF`, `TOP n` (also in subqueries, `WITH TIES`), `IIF`/`IF`, `GROUP_CONCAT … SEPARATOR`,

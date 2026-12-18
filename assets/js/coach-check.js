@@ -1263,6 +1263,11 @@ SET search_path TO public, compat;`;
     const S = LAB().sameResult;
     out.base = { ok: S(mine.res, V.base), mineRows: mine.res.rows.length, mineCols: mine.res.cols.length, expRows: V.base.rows.length, expCols: V.base.cols.length, mine: trim(mine.res), expect: trim(V.base) };
     out.colsNote = colsNote(mine.res, V.base);
+    if (out.base.ok && mine.res.rows.length > 1) {
+      // rows right, order different: a note, not a fail (judges only check order when the task asks for one)
+      const keys = orderKeys(refs[0], V.base.cols);
+      if (keys && inOrder(V.base, keys) && !inOrder(mine.res, keys)) out.orderNote = `The rows match, but not in the model answer's order (ORDER BY ${keys.map((k) => k.name + (k.desc ? " DESC" : "")).join(", ")}). If the task says "ordered by …", add that ORDER BY: without it the order isn't guaranteed.`;
+    }
     if (!out.base.ok && mine.res.cols.length === V.base.cols.length) Object.assign(out.base, rowDiff(mine.res, V.base));
     if (!out.base.ok && !out.colsNote) out.valueDiff = valueDiff(mine.res, V.base);
     if (!out.base.ok && out.base.extraN && !out.colsNote) { try { out.extraTrace = await extraTrace(mine.sql, seed, mine.res, out.base.extra, V.base, mine.compat); } catch (e) { out.extraTrace = null; } }
@@ -1300,6 +1305,39 @@ SET search_path TO public, compat;`;
     return { missing: missing.slice(0, 4), missingN: missing.length, extra: extra.slice(0, 4), extraN: extra.length };
   }
   const trim = (r) => ({ cols: r.cols, rows: r.rows.slice(0, 8), more: Math.max(0, r.rows.length - 8) });
+  // the reference's final ORDER BY, when every key is an output column (name or position): [{i, desc, name}]
+  function orderKeys(sql, cols) {
+    const m = maskQ(sql), re = /\bORDER\s+BY\b/gi;
+    let x, at = -1;
+    while ((x = re.exec(m))) { let d = 0; for (let i = 0; i < x.index; i++) { if (m[i] === "(") d++; else if (m[i] === ")") d--; } if (d === 0) at = x.index + x[0].length; }
+    if (at < 0) return null;
+    const names = cols.map((c) => String(c).toLowerCase()), out = [];
+    for (const it of topSplit(sql.slice(at, clauseEnd(m, at)), ",")) {
+      const k = /^(.*?)(?:\s+(ASC|DESC))?(?:\s+NULLS\s+(FIRST|LAST))?$/is.exec(it.trim());
+      if (!k || k[3]) return null;
+      const e = k[1].trim().replace(/^"(.*)"$/, "$1").replace(/^\w+\.(?=\w+$)/, "");
+      const i = /^\d+$/.test(e) ? +e - 1 : names.indexOf(e.toLowerCase());
+      if (i < 0 || i >= cols.length) return null;
+      out.push({ i, desc: /DESC/i.test(k[2] || ""), name: cols[i] });
+    }
+    return out.length ? out : null;
+  }
+  function inOrder(res, keys) {
+    const val = (v) => (v instanceof Date ? v.getTime() : typeof v === "number" ? v : typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v) ? +v : v === null ? null : String(v));
+    const cmp = (a, b) => {
+      for (const { i, desc } of keys) {
+        const x = val(a[i]), y = val(b[i]);
+        if (x === y) continue;
+        if (x === null) return desc ? -1 : 1; // PostgreSQL: NULLs last ascending, first descending
+        if (y === null) return desc ? 1 : -1;
+        const c = typeof x === typeof y ? (x < y ? -1 : 1) : String(x) < String(y) ? -1 : 1;
+        return desc ? -c : c;
+      }
+      return 0;
+    };
+    for (let r = 1; r < res.rows.length; r++) if (cmp(res.rows[r - 1], res.rows[r]) > 0) return false;
+    return true;
+  }
   function colsNote(a, b) {
     if (a.cols.length !== b.cols.length) return `You return ${a.cols.length} column(s); expected ${b.cols.length} (${b.cols.join(", ")}).`;
     const an = a.cols.map((c) => c.toLowerCase()), bn = b.cols.map((c) => c.toLowerCase());
@@ -1319,6 +1357,7 @@ SET search_path TO public, compat;`;
       L.push(r.base.ok ? "On the sample data the query returns exactly the expected rows." :
         `On the sample data the result is WRONG: ${r.base.mineRows} row(s) x ${r.base.mineCols} col(s), expected ${r.base.expRows} x ${r.base.expCols}.`);
       if (r.colsNote) L.push(r.colsNote);
+      if (r.orderNote) L.push(r.orderNote + " (Not counted as wrong.)");
       if (r.base.missingN) L.push(`Rows MISSING from the learner's result (${r.base.missingN}): ${r.base.missing.map((x) => "(" + x + ")").join(", ")}${r.base.missingN > r.base.missing.length ? ", …" : ""}`);
       if (r.base.extraN) L.push(`EXTRA or wrong rows in the learner's result (${r.base.extraN}): ${r.base.extra.map((x) => "(" + x + ")").join(", ")}${r.base.extraN > r.base.extra.length ? ", …" : ""}`);
       const bad = (r.variants || []).filter((v) => !v.ok);
@@ -1350,7 +1389,7 @@ SET search_path TO public, compat;`;
     return L.join("\n");
   }
 
-  const api = { check, expected, journey, extraTrace, valueDiff, mutants, bugPuzzles, mutationKey, repairs, oneFix, REPAIRS, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _mysqlDiv: mysqlDiv, _nullsFlip: nullsFlip, _groupCols: groupCols, _cache: cache };
+  const api = { check, expected, journey, extraTrace, valueDiff, mutants, bugPuzzles, mutationKey, repairs, oneFix, REPAIRS, lint, variants, validVariants, shim, explainError, factsText, perfText, runMine, skeleton, techniques, techName, TECH, perfReview, indexIdeas, trace, COMPAT_SQL, _mysqlDiv: mysqlDiv, _nullsFlip: nullsFlip, _orderKeys: orderKeys, _inOrder: inOrder, _groupCols: groupCols, _cache: cache };
   root.SQLM_CHECK = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

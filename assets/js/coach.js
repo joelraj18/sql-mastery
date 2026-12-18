@@ -1019,6 +1019,7 @@
       L.push(c.note || "");
     } else if (c.ok) {
       L.push("**Nice.** Now say it out loud in three sentences: the pattern, the grain of the result, and one edge case you handled.");
+      if (c.orderNote) L.push("**One detail:** your rows come back in a different order from the model answer. Check whether the task asks for an order; if it does, add the ORDER BY (see the check above).");
       if (lvl() === "expert") L.push("**Push further:** **Performance review** (indexes, plan, complexity), **Solve it another way**, or a **Harder follow-up**.");
       else L.push(`Be ready for the follow-up: *${(D.u || [])[0] || "How would you make this faster on a big table?"}*`);
       if (lvl() === "beginner") L.push("Then close the solution tabs and write it once more from memory tomorrow: that's what makes it stick.");
@@ -1295,6 +1296,7 @@
     const rows = [];
     if (c.error) rows.push(esc(c.error) + (c.errorHelp ? `<div class="muted">${esc(c.errorHelp)}</div>` : ""));
     if (c.colsNote) rows.push(esc(c.colsNote));
+    if (c.orderNote) rows.push(`<div class="cc-dialect">↕ ${esc(c.orderNote)}</div>`);
     if (c.base && c.base.missingN) rows.push(`Missing rows: ${c.base.missing.map((x) => `<code>(${esc(x)})</code>`).join(" ")}${c.base.missingN > c.base.missing.length ? " …" : ""}`);
     if (c.base && c.base.extraN) rows.push(`Extra/wrong rows: ${c.base.extra.map((x) => `<code>(${esc(x)})</code>`).join(" ")}${c.base.extraN > c.base.extra.length ? " …" : ""}`);
     if (c.variants && c.variants.length) rows.push(`<details><summary>Edge-case data (${c.variants.length - bad.length} of ${c.variants.length} match)</summary><ul class="cvar">${c.variants.map((v) => `<li class="${v.ok ? "ok" : "bad"}">${v.ok ? "✓" : "✗"} ${esc(v.label)}${v.ok ? "" : v.err ? " (error)" : ` (${v.mineRows} vs ${v.expRows} rows)`}</li>`).join("")}</ul>${c.confidence !== "high" ? '<div class="muted">Generated data may include cases the problem\'s constraints rule out.</div>' : ""}</details>`);
@@ -1521,7 +1523,7 @@
     addMsg({ r: "assistant", local: true, acts: [["bug:reveal", "Show me the bug"]], t: `**Spot the bug.** This query${dialectOf(cur) !== "postgres" ? " (in PostgreSQL)" : ""} is *almost* right: one small change breaks it${b.subtle ? ", and it still gives the right answer on the sample data" : ""}.\n\`\`\`sql\n${b.sql}\n\`\`\`\n**What's wrong, and what data would expose it?** Answer in a sentence, or paste the fixed query and I'll check it. ${again ? `(You've seen every puzzle for this problem${all.length > 1 ? "; starting over" : ": this is the same one again, so try explaining it out loud"}.)` : `(${left.length} puzzle${left.length > 1 ? "s" : ""} left for this problem.)`}` });
   }
   const slimCheck = (c) => ({
-    ran: c.ran, ok: c.ok, error: c.error, errorHelp: c.errorHelp, timeout: c.timeout, colsNote: c.colsNote,
+    ran: c.ran, ok: c.ok, error: c.error, errorHelp: c.errorHelp, timeout: c.timeout, colsNote: c.colsNote, orderNote: c.orderNote,
     base: c.base ? { ok: c.base.ok, mineRows: c.base.mineRows, expRows: c.base.expRows, missing: c.base.missing, missingN: c.base.missingN, extra: c.base.extra, extraN: c.base.extraN, mine: c.base.mine, expect: c.base.expect } : null,
     variants: c.variants, lint: c.lint, shim: c.shim, dialect: c.dialect, divDiffers: c.divDiffers, confidence: c.confidence, ms: c.ms, note: c.note,
     example: c.example, journey: c.journey, extraTrace: c.extraTrace, valueDiff: c.valueDiff, trace: c.trace, plan: c.plan, perf: c.perf, indexes: c.indexes, tech: c.tech, ranSql: c.ranSql,
