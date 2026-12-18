@@ -63,7 +63,9 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
     `area >= 3000000`, both ends of a `BETWEEN`, a string exactly N long for `CHAR_LENGTH(x) > N`, equal values
     for `w1.temperature > w2.temperature`, a row where `x + y` equals `z`, two events exactly
     `INTERVAL '10 minutes'` apart within the same `LAG` partition, every row of a date range moved onto
-    its start, one row fewer or one more so a count lands on `HAVING COUNT(*) >= 5` or `run_len >= 3`; each is kept only if flipping `>`/`>=` changes the answer, so a
+    its start, one row fewer or one more so a count lands on `HAVING COUNT(*) >= 5` or `run_len >= 3`, and for a
+    `UNION ALL` a value that both halves return in the same output column (a movie titled like the top user),
+    which `UNION` would silently de-duplicate; each is kept only if flipping `>`/`>=` changes the answer, so a
     `>` vs `>=` slip can't pass as correct; likewise a tie for the top value *inside one group* of a
     `RANK() OVER (PARTITION BY …)`, kept only if `ROW_NUMBER()` would answer differently, or a tie on the
     first of several window sort keys so the next one has to break it). Edge cases that would only test a

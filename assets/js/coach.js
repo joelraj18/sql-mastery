@@ -1026,7 +1026,8 @@
     } else if (c.base && c.base.ok) {
       const bad = (c.variants || []).filter((v) => !v.ok);
       L.push(`**Next:** imagine the data where ${bad[0] ? bad[0].label : "the edge case happens"}${c.example ? " (shown in the check above, with the expected and your output)" : ""}. Walk your query through it clause by clause: where does it go wrong?`);
-      if (bad[0] && bad[0].kind === "boundary") L.push("**A value exactly on the limit:** should it be in or out? Match the task's words to the operator: *more than / after* → `>`, *at least / on or after* → `>=`, *less than / before* → `<`, *at most / up to* → `<=`, and `BETWEEN a AND b` includes **both** ends. For a date range, `>= start AND < next_day` is the safe form.");
+      if (bad[0] && bad[0].kind === "union") L.push("**Two halves, same row:** `UNION` removes duplicate rows across *and* within both halves, so when the two parts happen to return the same value one of them disappears. If every half's rows should be kept, use `UNION ALL` (it's also faster: no de-duplication step).");
+      else if (bad[0] && bad[0].kind === "boundary") L.push("**A value exactly on the limit:** should it be in or out? Match the task's words to the operator: *more than / after* → `>`, *at least / on or after* → `>=`, *less than / before* → `<`, *at most / up to* → `<=`, and `BETWEEN a AND b` includes **both** ends. For a date range, `>= start AND < next_day` is the safe form.");
       else { const q = refConcepts(p).find((x) => /NULL|ties|duplicates|NO match/.test(x.q)); if (q) L.push(q.q); }
     } else {
       if (c.valueDiff && c.valueDiff.kind !== "other") L.push(valueLine(c.valueDiff));

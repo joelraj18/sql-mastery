@@ -578,6 +578,45 @@ SET search_path TO public, compat;`;
         });
       });
     }
+    // UNION ALL: a value of one half equal to the value in the same output column of the other half, so
+    // UNION would drop a row. Columns are paired by position across the two select lists.
+    const um = maskQ(src);
+    if (/\bUNION\s+ALL\b/i.test(um)) {
+      const fl = src.replace(/\bUNION\s+ALL\b/gi, "UNION");
+      const depthAt = (i) => { let d = 0; for (let j = 0; j < i; j++) { if (um[j] === "(") d++; else if (um[j] === ")") d--; } return d; };
+      const listAt = (i) => { // select list starting right after SELECT at i
+        const st = i + /^SELECT\s+(?:DISTINCT\s+)?/i.exec(um.slice(i))[0].length;
+        return topSplit(src.slice(st, clauseEnd(um, st, /^FROM\b/i)), ",").map((x) => { const e = x.replace(/\s+(?:AS\s+)?"?\w+"?\s*$/i, (t) => (/^\s*[\w.]+\s*$/.test(x) ? t : "")).trim(); const k = /^(?:\w+\.)?(\w+)$/.exec(e) || /^(?:\w+\.)?(\w+)\s+(?:AS\s+)?"?\w+"?$/i.exec(x.trim()); return k ? k[1].toLowerCase() : null; });
+      };
+      const pairs = new Set(), ure = /\bUNION\s+ALL\b/gi;
+      let x;
+      while ((x = ure.exec(um))) {
+        const r = /^[\s(]*/.exec(um.slice(x.index + x[0].length)), ri = x.index + x[0].length + r[0].length;
+        if (!/^SELECT\b/i.test(um.slice(ri))) continue;
+        let li = -1;
+        const before = um.slice(0, x.index).replace(/\s+$/, "");
+        if (before.endsWith(")")) { let d = 0; for (let j = before.length - 1; j >= 0; j--) { if (um[j] === ")") d++; else if (um[j] === "(" && --d === 0) { li = j + 1 + /^\s*/.exec(um.slice(j + 1))[0].length; break; } } }
+        else { const d0 = depthAt(x.index), re2 = /\bSELECT\b/gi; let y; while ((y = re2.exec(um)) && y.index < x.index) if (depthAt(y.index) === d0) li = y.index; }
+        if (li < 0 || !/^SELECT\b/i.test(um.slice(li))) continue;
+        const L = listAt(li), R = listAt(ri);
+        L.forEach((n, i) => { if (n && R[i]) pairs.add(n + "|" + R[i]); });
+      }
+      const g = "un" + gid++, colsOf = (n) => { const r = []; seed.tables.forEach((t, ti) => t.cols.forEach(([cn, ty], ci) => { if (cn.toLowerCase() === n && t.rows.length) r.push({ t, ti, ci, cn, ty }); })); return r; };
+      let n = 0;
+      [...pairs].forEach((pr) => {
+        const [na, nb] = pr.split("|");
+        for (const A of colsOf(na)) for (const B of colsOf(nb)) for (const [a, b] of [[A, B], [B, A]]) {
+          if ((a.ti === b.ti && a.ci === b.ci) || (NUMT.has(a.ty) !== NUMT.has(b.ty)) || (a.ty === "text") !== (b.ty === "text")) continue;
+          const vals = [...new Set(a.t.rows.map((r) => r[a.ci]).filter((v) => v !== null))].slice(0, 5);
+          let k2 = 0;
+          b.t.rows.slice(0, 5).forEach((r, k) => vals.forEach((v) => {
+            if (r[b.ci] === v || k2 >= 25) return;
+            k2++;
+            push("union", `a ${b.t.name}.${b.cn} equals a ${a.t.name}.${a.cn} (${typeof v === "string" ? `'${v}'` : v}): both halves of the UNION ALL give the same row`, b.ti, (sd) => { sd.tables[b.ti].rows[k][b.ci] = v; }, fl, g + ":" + n++);
+          }));
+        }
+      });
+    }
     // column vs column on a numeric measure: make every value equal
     const cc = /(?:\b\w+\.)?\b([A-Za-z_]\w*)\s*(>=|<=|>|<)\s*(?:\w+\.)?([A-Za-z_]\w*)\b(?!\s*\()/g;
     while ((m = cc.exec(src))) {
@@ -662,7 +701,7 @@ SET search_path TO public, compat;`;
       good.push({ ...v, expect: rs[0], alt, changes: !S(rs[0], base) });
     }
     // boundary data discriminates even when it doesn't change the answer (> vs >= does change it)
-    const order = { boundary: 0, tie: 1, null: 2, dup: 3, empty: 4, single: 5 };
+    const order = { boundary: 0, union: 0, tie: 1, null: 2, dup: 3, empty: 4, single: 5 };
     const pri = (v) => v.changes || !!v.flip;
     good.sort((a, b) => (pri(b) - pri(a)) || (order[a.kind] - order[b.kind]));
     const out = { base, list: good.slice(0, max || 10), refsAgree: refs.length };
