@@ -102,6 +102,10 @@
   function withData(seed, fn) {
     const job = queue.then(async () => {
       const db = await getDB();
+      // a clean session every run: an earlier query may have left a transaction open, a TEMP table that
+      // hides a data table, SET values, prepared statements or cursors
+      try { await db.exec("ROLLBACK"); } catch (e) { /* no transaction open */ }
+      try { await db.exec("DISCARD ALL"); } catch (e) { /* keep going: the schema reset below still runs */ }
       await db.exec("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; SET search_path TO public;");
       if (seed) await db.exec(setupSQL(seed, "postgres"));
       return fn(db);

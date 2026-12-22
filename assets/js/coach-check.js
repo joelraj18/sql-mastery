@@ -1285,6 +1285,7 @@ SET search_path TO public, compat;`;
     const task = args.task || "";
     const out = { ran: false, lint: lint(sql, { ref: refs && refs[0], tsCols, wantsOrder: /\b(order(ed)? by|sorted|ascending|descending)\b/i.test(task), allowStar: /\b(delete|update|all columns)\b/i.test(task) }) };
     if (!seed || !refs || !refs.length) { out.note = "This exercise has no sample data, so the query wasn't run."; return out; }
+    if (!strip(sql || "").replace(/[\s;]+/g, "")) { out.note = "There's no SQL to check yet: the query is empty (or only comments). Write it in Try it, or paste it here."; return out; }
     const mine = await runMine(seed, sql, dialect, false, { portable: true });
     out.ran = true;
     if (mine.err) {
