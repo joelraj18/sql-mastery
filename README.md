@@ -231,7 +231,8 @@ then visit http://localhost:8000.
   from its `viz` list plus its patterns (`PAT2VIZ` in `assets/js/app.js`).
 - Per-problem step-through visualizer: `assets/js/steps.js` (parses the solution into steps, runs each on PGlite,
   renders and animates it). Sandbox and the PGlite loader: `assets/js/lab.js`.
-- Group / IDs / sync: `assets/js/group.js`, settings in `assets/js/config.js`.
+- Group / IDs / sync: `assets/js/group.js`, settings in `assets/js/config.js`. The top of `group.js` also keeps
+  progress and profile the same in all open tabs.
 - Printable workbooks: after changing problems, solutions or sample data, rebuild both PDFs with
   `npm i @electric-sql/pglite playwright && node tools/make-workbook.mjs`.
 - Coach chat: UI, rooms, prompts and the offline coach in `assets/js/coach.js`; models, voice and the

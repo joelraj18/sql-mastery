@@ -1413,6 +1413,7 @@
       if (!sql && intent === "perf") { const lc = lastCheckMsg(); if (lc) sql = lc.sql; }
       if (!sql) { addMsg({ r: "assistant", t: `There's no query to ${intent === "perf" ? "review" : intent === "read" ? "read" : "check"} yet. Write it in the **Try it** tab (or paste the SQL here), then press **${intent === "perf" ? "Performance review" : intent === "read" ? (room.mode === "talk" ? "Narrate my query" : "Read my query") : "Check my query"}** again.`, local: true, ui: true }, false); return; }
     }
+    sql = window.SQLM_LAB.tidy(sql);     // curly quotes from a phone or a document
     if (intent === "read") {
       addMsg({ r: "user", t: text || CHIP_TEXT.read, intent });
       const lc = lastCheckMsg(), same = lc && lc.sql && lc.sql.trim().replace(/;\s*$/, "") === sql.trim().replace(/;\s*$/, "") && lc.check;

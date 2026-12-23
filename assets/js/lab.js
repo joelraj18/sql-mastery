@@ -84,6 +84,25 @@
   }
 
   /* ---------------------------------------------------------------------
+     Phones and documents turn ' " - -- and the space into curly quotes, other
+     dashes and special spaces. PostgreSQL can't read those, so they become the
+     plain characters again. Quotes and dashes that stand in straight quotes or in
+     a comment are left alone.
+     --------------------------------------------------------------------- */
+  const ODD = /[\u2010-\u2015\u2018-\u201f\u2212\u00a0\u2000-\u200d\u202f\u205f\u2060\u3000\ufeff]/;
+  const quotes = (s) => s.replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"');
+  const dashes = (s) => s.replace(/[\u2014\u2015]/g, "--").replace(/[\u2010-\u2013\u2212]/g, "-");
+  function tidy(sql) {
+    if (!ODD.test(sql)) return sql;
+    const s = sql.replace(/[\u200b-\u200d\u2060\ufeff]/g, "").replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
+    const out = s.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|--.*|\/\*[^]*?\*\/|([\u2018-\u201b][^'\u2018-\u201b]*['\u2018-\u201b]|[\u201c-\u201f][^"\u201c-\u201f]*["\u201c-\u201f])|[\u2010-\u2015\u2018-\u201f\u2212]/g,
+      (m, curly) => (curly ? quotes(m) : m.length === 1 ? dashes(quotes(m)) : m));
+    // a string that starts with one kind of quote and ends with the other: then every quote counts
+    const open = (q) => scan(q).some((t) => t.t === "str" && t.e > q.length), all = dashes(quotes(s));
+    return open(out) && !open(all) ? all : out;
+  }
+
+  /* ---------------------------------------------------------------------
      Engine (PGlite) and value formatting
      --------------------------------------------------------------------- */
   let dbPromise = null, queue = Promise.resolve();
@@ -218,8 +237,13 @@
       return seed && seed.check ? await q(db, seed.check) : r;
     });
     const act = async (a) => {
-      const sql = ta.value.trim();
       if (a === "clear") { ta.value = ""; localStorage.removeItem(KEYT); out.innerHTML = ""; ta.focus(); return; }
+      const text = tidy(ta.value), sql = text.trim();
+      if (text !== ta.value) {     // show the query that runs, and keep the cursor where it was
+        const at = tidy(ta.value.slice(0, ta.selectionStart)).length;
+        ta.value = text; localStorage.setItem(KEYT, text);
+        if (ta === document.activeElement) ta.setSelectionRange(at, at);
+      }
       if (!sql) { out.innerHTML = `<div class="lab-note">Type a query first.</div>`; return; }
       out.innerHTML = loadingHTML("Running…");
       try {
@@ -249,7 +273,7 @@
       ${tableHTML({ cols: t.cols.map((c) => c[0]), rows: t.rows.map((r) => r.map((v) => (v === null ? null : String(v)))) })}</div>`).join("")}</div>`;
   }
 
-  const api = { setupSQL, scan, splitStatements, withData, q, runScript, sameResult, norm,
+  const api = { setupSQL, scan, tidy, splitStatements, withData, q, runScript, sameResult, norm,
     mountTry, sampleHTML, tableHTML, getDB, errHTML, _setDB: (p) => { dbPromise = p; } };
   root.SQLM_LAB = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

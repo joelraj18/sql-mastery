@@ -54,12 +54,8 @@
   }
 
   /* ---------------- persistent state ---------------- */
-  const KEY = "sqlm.state";
-  const state = Object.assign(
-    { done: {}, star: {}, notes: {}, practice: false },
-    (() => { try { return JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch (e) { return {}; } })()
-  );
-  const save = () => localStorage.setItem(KEY, JSON.stringify(state));
+  const saved = window.SQLM_shared("sqlm.state", { done: {}, star: {}, notes: {}, practice: false }, () => fromOtherTab());
+  const state = saved.live, save = saved.save;
 
   /* ---------------- ui state ---------------- */
   const ui = {
@@ -141,7 +137,7 @@
   window.SQLM_codeBox = codeBox;
 
   /* ---------------- progress ---------------- */
-  function updateProgress() {
+  function updateProgress(quiet) {
     const n = ALL.filter((p) => state.done[p.id]).length;
     $("#progress-text").textContent = `${n}/${ALL.length}`;
     $("#progress-fill").style.width = (100 * n / ALL.length) + "%";
@@ -150,7 +146,7 @@
       $$(`[data-wkcount="${w.n}"]`).forEach((el) => (el.textContent = `${d}/${w.problems.length}`));
       $$(`[data-wkbar="${w.n}"]`).forEach((el) => (el.style.width = (100 * d / w.problems.length) + "%"));
     });
-    if (GROUP) GROUP.onProgress();
+    if (GROUP && !quiet) GROUP.onProgress();
   }
 
   /* ---------------- routing ---------------- */
@@ -390,6 +386,26 @@
     const el = document.getElementById("prob-" + id);
     if (el) el.outerHTML = problemRow(BY_ID[id]);
     mountPanels();
+  }
+
+  // Another tab changed something. Only the marks are painted again, so open panels, query results and the
+  // place where you are typing stay as they are. (That tab also sends the progress to the group.)
+  function fromOtherTab() {
+    const pt = $("#practice-toggle"), list = $$(".prob").map((el) => el.dataset.id).join();
+    if (pt && pt.checked !== !!state.practice) { pt.checked = !!state.practice; ui.revealed.clear(); renderProblemLists(); }
+    else if (rendered.roadmap && list !== ALL.filter(matches).map((p) => p.id).join()) renderProblemLists();
+    else $$(".prob").forEach(paintMarks);
+    updateProgress(true);
+    if (!$("#view-review").hidden) renderReview();
+  }
+  function paintMarks(el) {
+    const id = el.dataset.id, done = !!state.done[id], star = !!state.star[id];
+    el.classList.toggle("done", done);
+    $(".check", el).setAttribute("aria-pressed", done);
+    $(".star", el).classList.toggle("on", star); $(".star", el).textContent = star ? "★" : "☆";
+    const btn = $(".pd-actions [data-done]", el), note = $("[data-note]", el), text = state.notes[id] || "";
+    if (btn) btn.textContent = done ? "✓ Solved" : "Mark solved";
+    if (note && note.value !== text && !(document.hasFocus() && note === document.activeElement)) note.value = text;
   }
 
   /* =======================================================================
@@ -719,6 +735,7 @@
     f.text().then((txt) => {
       try {
         const d = JSON.parse(txt);
+        saved.take();
         ["done", "star", "notes"].forEach((k) => { if (d[k] && typeof d[k] === "object") state[k] = d[k]; });
         save(); Object.keys(rendered).forEach((k) => delete rendered[k]); route(); updateProgress(); toast("Progress imported");
       } catch (err) { toast("That file isn't a valid export"); }
@@ -727,7 +744,7 @@
   });
   $("#reset-btn").addEventListener("click", () => {
     if (!confirm("Reset all progress, stars and notes? This can't be undone (export first if unsure).")) return;
-    state.done = {}; state.star = {}; state.notes = {}; save();
+    saved.take(); state.done = {}; state.star = {}; state.notes = {}; save();
     Object.keys(rendered).forEach((k) => delete rendered[k]); route(); updateProgress(); toast("Progress reset");
   });
 

@@ -1,4 +1,60 @@
 /* =========================================================================
+   Saved values that several open tabs can change (progress and profile).
+
+   Every tab keeps its own copy in memory. Before a tab saves, it takes over
+   what other tabs wrote since, entry by entry: only the entries that *this*
+   tab changed win. So a problem ticked in one tab never wipes a note that
+   was written in another one.
+   ========================================================================= */
+(function () {
+  "use strict";
+  const plain = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const copy = (v) => JSON.parse(JSON.stringify(v));
+
+  // live: this tab's values. base: what was stored when we last looked. theirs: what is stored now
+  function merge(live, base, theirs) {
+    new Set([...Object.keys(live), ...Object.keys(theirs)]).forEach((k) => {
+      const b = plain(base) ? base[k] : undefined;
+      if (plain(live[k]) && plain(theirs[k])) merge(live[k], b, theirs[k]);
+      else if (same(live[k], b)) { if (k in theirs) live[k] = theirs[k]; else delete live[k]; }
+    });
+  }
+
+  /* key       where it is stored
+     defaults  the values to start with
+     changed   called after another tab changed something
+     returns   live: the values, always the same object
+               save(): store them
+               take(): look for changes of other tabs (also happens by itself) */
+  window.SQLM_shared = function (key, defaults, changed) {
+    // null: nothing there, or nothing we can read. This tab then keeps what it has
+    const read = () => {
+      try { const v = JSON.parse(localStorage.getItem(key)); return plain(v) ? Object.assign(copy(defaults), v) : null; }
+      catch (e) { return null; }
+    };
+    const live = read() || copy(defaults);
+    let base = copy(live);
+    function take() {
+      const theirs = read(), was = JSON.stringify(live);
+      if (!theirs || same(theirs, base)) return;
+      merge(live, base, copy(theirs));
+      base = theirs;
+      if (JSON.stringify(live) !== was) changed();
+    }
+    function save() {
+      take();
+      const text = JSON.stringify(live);
+      localStorage.setItem(key, text);
+      base = JSON.parse(text);
+    }
+    window.addEventListener("storage", (e) => { if (e.key === key) take(); });
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) take(); });
+    return { live, save, take };
+  };
+})();
+
+/* =========================================================================
    Group: your unique ID, a private access code, an optional name, and a
    board with everyone's progress.
 
@@ -69,13 +125,15 @@
   };
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-  const PKEY = "sqlm.profile";
-  const prof = Object.assign({ code: "", name: "", group: "", members: [], cloud: null }, (() => { try { return JSON.parse(localStorage.getItem(PKEY) || "{}") || {}; } catch (e) { return {}; } })());
+  // sent: the progress that the online copy had when we last saved or loaded it
+  const { live: prof, save: saveProf } = window.SQLM_shared("sqlm.profile", { code: "", name: "", group: "", members: [], cloud: null, sent: null }, () => {
+    paintChip();
+    if (groupVisible() && !/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)) render();
+  });
   if (!validCode(prof.code)) prof.code = newCode();
   prof.id = idOf(prof.code);
   const cfg = window.SQLM_CONFIG || {};
   if (!prof.group && cfg.defaultGroup) prof.group = cfg.defaultGroup;
-  const saveProf = () => localStorage.setItem(PKEY, JSON.stringify(prof));
   saveProf();
 
   /* ---------------- progress <-> bits ---------------- */
@@ -144,9 +202,9 @@
     // nothing worth storing yet (no name, nothing solved, no group of their own choosing): don't create a row,
     // so visitors who only browse don't fill the default group's board
     const autoGroup = !prof.group || prof.group.toLowerCase() === String(cfg.defaultGroup || "").toLowerCase();
-    if (autoGroup && !prof.name && !Object.keys(app().state.done).length) { sync.status = "ok"; sync.last = Date.now(); paintSync(); return; }
+    if (autoGroup && !prof.name && !prof.sent && !Object.keys(app().state.done).length) { sync.status = "ok"; sync.last = Date.now(); paintSync(); return; }
     try {
-      const args = { p_code: prof.code, p_name: prof.name, p_grp: prof.group, p_bits: myBits(), p_solved: Object.keys(app().state.done).length };
+      const code = prof.code, bits = myBits(), args = { p_code: code, p_name: prof.name, p_grp: prof.group, p_bits: bits, p_solved: Object.keys(app().state.done).length };
       const ls = lastSolved();
       if (sync.legacy) await rpc("sqlm_save", args);
       else {
@@ -154,6 +212,7 @@
         catch (e) { if (!isMissingFn(e)) throw e; sync.legacy = true; await rpc("sqlm_save", args); }
       }
       sync.status = "ok"; sync.last = Date.now();
+      if (code === prof.code && prof.sent !== bits) { prof.sent = bits; saveProf(); }
     } catch (e) { sync.status = "Sync failed: " + e.message; }
     paintSync();
   }
@@ -163,7 +222,11 @@
     if (!row) return false;
     if (row.name && !prof.name) prof.name = row.name;
     if (row.grp && !prof.group) prof.group = row.grp;
-    mergeDone(bitsToSet(row.bits));
+    // online the last time, but not here any more: it was reset or unticked on this device, so it doesn't come back
+    const online = bitsToSet(row.bits), before = bitsToSet(prof.sent);
+    before.forEach((id) => { if (!app().state.done[id]) online.delete(id); });
+    mergeDone(online);
+    prof.sent = row.bits || "";
     saveProf();
     return true;
   }
@@ -415,7 +478,7 @@
       if (!validCode(c)) { toast("Access codes look like SQLM-XXXX-XXXX-XXXX"); return; }
       if (c === prof.code) { toast("That's already your code"); return; }
       if (!confirm(`Switch this device to ID ${fmtId(idOf(c))}? Progress already on this device is kept and merged.`)) return;
-      prof.code = c; prof.id = idOf(c); saveProf(); paintChip();
+      prof.code = c; prof.id = idOf(c); prof.sent = ""; saveProf(); paintChip();
       toast(`Signed in as ${fmtId(prof.id)}`);
       if (cloudCfg()) refreshCloud(true); else render();
     }
@@ -453,6 +516,8 @@
   let pageTimer = null;
   function boot() {
     paintChip();
+    // the first visit since `sent` exists: what is solved here was sent before
+    if (prof.sent == null) { prof.sent = Object.keys(app().state.done).length ? myBits() : ""; saveProf(); }
     if (cloudCfg()) refreshCloud(true).then(() => ping());
     setInterval(() => tick(false), 10000);
     document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(true); });
