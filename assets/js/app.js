@@ -226,6 +226,8 @@
         <h1>10-week roadmap: basics → advanced</h1>
         <p>99 problems in learning order. Click a problem for the key idea, the solution in your dialect, a <b>step-by-step visualizer</b> that runs it on sample data,
         and a sandbox to try your own query. Tick it when you can write it from memory. Turn on <b>Practice mode</b> to hide solutions until you've tried.</p>
+        <p class="dl-line"><a class="btn small" href="downloads/SQL-Mastery-practice-workbook.pdf" download>⬇ Printable workbook (PDF)</a>
+          <span class="muted">All 99 problems with their tables and expected output, two ruled spaces to write your code, and an answer key at the back. For offline practice.</span></p>
       </div>
       <div class="roadmap">
         <aside class="sidebar">
