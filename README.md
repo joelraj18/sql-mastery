@@ -5,9 +5,10 @@ No build step, no dependencies: plain HTML/CSS/JS, so it runs straight on GitHub
 
 ## What's inside
 
-- **Printable workbook** (`downloads/SQL-Mastery-practice-workbook.pdf`, linked at the top of the Roadmap):
-  every problem on its own A4 page with its tables, the expected output on the sample data and two ruled
-  boxes to write your code in, plus an answer key at the back. For offline practice.
+- **Printable workbooks** (`downloads/SQL-Mastery-workbook-MySQL.pdf` and `…-PostgreSQL.pdf`, linked at the top
+  of the Roadmap): every problem on its own A4 page with its tables, the expected output on the sample data and
+  two ruled boxes to write your code in, plus an answer key at the back with every solution in that edition's
+  dialect. For offline practice.
 - **Roadmap**: 99 problems (LeetCode + DataLemur + 2 custom exercises) in 10 weeks.
   Each problem has the task, the key idea, a full solution (plus alternative solutions), common traps,
   links to related patterns/visualizations, and a personal notes box. Every problem has tabs:
@@ -231,7 +232,7 @@ then visit http://localhost:8000.
 - Per-problem step-through visualizer: `assets/js/steps.js` (parses the solution into steps, runs each on PGlite,
   renders and animates it). Sandbox and the PGlite loader: `assets/js/lab.js`.
 - Group / IDs / sync: `assets/js/group.js`, settings in `assets/js/config.js`.
-- Printable workbook: after changing problems, solutions or sample data, rebuild the PDF with
+- Printable workbooks: after changing problems, solutions or sample data, rebuild both PDFs with
   `npm i @electric-sql/pglite playwright && node tools/make-workbook.mjs`.
 - Coach chat: UI, rooms, prompts and the offline coach in `assets/js/coach.js`; models, voice and the
   killable query-check worker in `assets/js/coach-ai.js` (+ `assets/js/workers/`); query checks, edge-case data
